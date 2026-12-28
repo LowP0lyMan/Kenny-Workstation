@@ -1,0 +1,1011 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kenny — AI Agent Workspace</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("kenny_ui_theme") || "dark";
+        if (t !== "light" && t !== "dark" && t !== "amoled") t = "dark";
+        document.documentElement.setAttribute("data-theme", t);
+        if (localStorage.getItem("kenny_sidebar_collapsed") === "true") {
+          document.documentElement.classList.add("sidebar-collapsed");
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261228c" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Left Sidebar -->
+    <aside id="leftSidebar" class="sidebar">
+      <div class="brand-row">
+        <div id="brandHomeBtn" class="brand" title="Робочий простір">
+          <div class="brand-logo"><img src="/icons/Logo.png" alt="Kenny logo" class="brand-logo-img" /></div>
+          <div>
+            <div class="brand-name">Kenny</div>
+            <div class="brand-sub" data-i18n="brandSub">AI-агент та робочий простір</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Antigravity-style Project Switcher -->
+      <div class="project-box">
+        <div class="project-box-header">
+          <span class="sidebar-section-title" style="margin:0;" data-i18n="projectLabel">Активний проєкт</span>
+          <button type="button" id="openNewProjectBtn" class="btn btn-primary btn-xs" data-i18n="newProject">+ Новий проєкт</button>
+        </div>
+        <div class="project-select-row">
+          <select id="projectSelect" class="select-input full-width"></select>
+          <button
+            type="button"
+            id="removeProjectBtn"
+            class="icon-btn remove-project-btn"
+            title="Видалити проєкт зі списку (папка на ПК залишиться)"
+            aria-label="Видалити проєкт зі списку"
+          >🗑</button>
+        </div>
+        <div id="activeProjectPath" class="project-path" title="">...</div>
+      </div>
+
+      <!-- Project File Explorer -->
+      <div class="explorer-section">
+        <div class="section-header-row">
+          <span class="sidebar-section-title" style="margin:0;" data-i18n="projectFiles">Файли проєкту</span>
+          <div class="mini-actions">
+            <button type="button" id="explorerUpBtn" class="icon-btn" title="Up">↑</button>
+            <button type="button" id="newFileBtn" class="icon-btn" title="New File">+F</button>
+            <button type="button" id="newFolderBtn" class="icon-btn" title="New Folder">+D</button>
+            <button type="button" id="refreshExplorerBtn" class="icon-btn" title="Refresh">↻</button>
+          </div>
+        </div>
+        <div id="explorerPathHint" class="explorer-subpath">.</div>
+        <div id="fileExplorerList" class="file-list"></div>
+      </div>
+
+      <!-- Project Tasks / Conversations -->
+      <div class="tasks-section">
+        <div class="section-header-row">
+          <span class="sidebar-section-title" style="margin:0;" data-i18n="tasksTitle">Завдання проєкту</span>
+          <button type="button" id="newChatBtn" class="btn btn-ghost btn-xs" data-i18n="newTask">+ Нове завдання</button>
+        </div>
+        <div id="sessionList" class="session-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" id="sidebarSettingsBtn" class="sidebar-settings-btn nav-tab" data-view="settings">
+          <span class="ui-icon ui-icon-dual" aria-hidden="true">
+            <img class="ui-icon-img ui-icon-dark" src="/icons/Settings-Black-Theme.png" alt="" />
+            <img class="ui-icon-img ui-icon-light" src="/icons/Settings-White-Theme.png" alt="" />
+          </span>
+          <span data-i18n="navSettings">Налаштування</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Interactive Sidebar Border Handle (click to collapse / expand) -->
+    <div
+      id="sidebarBorderHandle"
+      class="sidebar-border-handle"
+      role="button"
+      tabindex="0"
+      title="Згорнути / розгорнути бічну панель (Ctrl+B)"
+      aria-label="Згорнути або розгорнути бічну панель"
+    ></div>
+
+    <!-- Main Area -->
+    <main class="main-area">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="provider-group">
+          <label class="field-label" for="providerSelect" data-i18n="providerLabel">Провайдер</label>
+          <select id="providerSelect" class="select-input">
+            <option value="gemini" data-i18n="providerGemini">Google Gemini</option>
+            <option value="openrouter" data-i18n="providerOpenRouter">OpenRouter</option>
+            <option value="groq" data-i18n="providerGroq">Groq</option>
+            <option value="mistral" data-i18n="providerMistral">Mistral</option>
+            <option value="cerebras" data-i18n="providerCerebras">Cerebras</option>
+            <option value="cloudflare" data-i18n="providerCloudflare">Cloudflare Workers AI</option>
+            <option value="zai" data-i18n="providerZai">Z.ai (Zhipu)</option>
+            <option value="local" data-i18n="providerLocal">Локальні моделі</option>
+            <option value="dual" data-i18n="providerDual">Team Work (Planners + Executors)</option>
+            <option value="switch_models" data-i18n="providerSwitchModels">Switch Models (Fallback Chain)</option>
+          </select>
+        </div>
+
+        <div class="model-group">
+          <div class="model-label-row">
+            <label class="field-label" for="modelSearch" data-i18n="modelLabel">Модель</label>
+          </div>
+          <div class="model-controls">
+            <input id="modelSearch" class="text-input model-filter" type="text" placeholder="Пошук моделі..." />
+            <select id="modelSelect" class="select-input model-select"></select>
+            <button type="button" id="favoriteModelBtn" class="btn btn-ghost btn-sm fav-btn hidden" title="Pin / Favorite model">☆</button>
+            <button type="button" id="refreshModelsBtn" class="btn btn-ghost btn-sm" title="Refresh">↻</button>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <label class="toggle-pill debug-pill" title="Debug Mode: live LLM raw chunks, HTTP status, stack traces & errors">
+            <input type="checkbox" id="debugModeToggle" />
+            <span data-i18n="debugModeLabel">Debug</span>
+          </label>
+          <button type="button" id="toggleEditorBtn" class="btn btn-secondary btn-sm" data-i18n="toggleEditor">Редактор</button>
+          <button type="button" id="toggleTerminalBtn" class="btn btn-secondary btn-sm active-toggle" data-i18n="toggleTerminal">Термінал</button>
+        </div>
+      </header>
+
+      <!-- Local AI Settings Bar (visible ONLY when Local Models provider is selected) -->
+      <div id="localSettingsBar" class="inference-bar hidden">
+        <label class="ctrl-slider-group" for="localTempRange">
+          <span class="ctrl-label" data-i18n="tempShortLabel">Temp</span>
+          <input id="localTempRange" class="ctrl-slider" type="range" min="0" max="2" step="0.05" value="0.7" />
+          <strong id="localTempVal" class="ctrl-val">0.70</strong>
+        </label>
+
+        <label class="ctrl-slider-group" for="localTopPRange">
+          <span class="ctrl-label" data-i18n="topPLabel">Top-P</span>
+          <input id="localTopPRange" class="ctrl-slider" type="range" min="0" max="1" step="0.01" value="0.9" />
+          <strong id="localTopPVal" class="ctrl-val">0.90</strong>
+        </label>
+
+        <label class="ctrl-slider-group" for="localMinPRange">
+          <span class="ctrl-label" data-i18n="minPLabel">Min-P</span>
+          <input id="localMinPRange" class="ctrl-slider" type="range" min="0" max="1" step="0.01" value="0.05" />
+          <strong id="localMinPVal" class="ctrl-val">0.05</strong>
+        </label>
+
+        <label class="ctrl-slider-group" for="localTopKRange">
+          <span class="ctrl-label" data-i18n="topKLabel">Top-K</span>
+          <input id="localTopKRange" class="ctrl-slider" type="range" min="1" max="200" step="1" value="40" />
+          <strong id="localTopKVal" class="ctrl-val">40</strong>
+        </label>
+
+        <label class="ctrl-slider-group" for="maxTokensRange">
+          <span class="ctrl-label" data-i18n="maxTokensLabel">Max tokens</span>
+          <input id="maxTokensRange" class="ctrl-slider" type="range" min="512" max="6144" step="256" value="2048" />
+          <strong id="maxTokensVal" class="ctrl-val">2048</strong>
+          <span id="maxTokensWarn" class="ctrl-warn hidden">⚠ n_ctx 8192</span>
+        </label>
+
+        <label class="ctrl-slider-group" for="historyLimitRange">
+          <span class="ctrl-label" data-i18n="historyLimitLabel">Пам'ять чату</span>
+          <input id="historyLimitRange" class="ctrl-slider" type="range" min="2" max="30" step="2" value="12" />
+          <strong id="historyLimitVal" class="ctrl-val">12</strong>
+        </label>
+
+        <span id="localBarSaveMsg" class="hint"></span>
+      </div>
+
+      <!-- VIEW 1: Antigravity-style Project Workspace (Editor + Agent + Integrated Windows Terminal) -->
+      <section id="view-workspace" class="view active">
+        <div class="workspace-upper">
+          <!-- Optional Split File Editor Pane -->
+          <div id="editorPane" class="editor-pane hidden">
+            <div class="pane-header">
+              <code id="editorFilePath" class="editor-filepath">—</code>
+              <div class="row-actions">
+                <span id="editorSaveStatus" class="muted" style="font-size:12px;"></span>
+                <button type="button" id="askAboutFileBtn" class="btn btn-secondary btn-xs" data-i18n="askAboutFileBtn">🤖 Запитати Kenny</button>
+                <button type="button" id="saveFileBtn" class="btn btn-primary btn-xs" data-i18n="saveFileBtn">💾 Зберегти</button>
+                <button type="button" id="closeEditorBtn" class="icon-btn" title="Close">×</button>
+              </div>
+            </div>
+            <div id="editorEmptyState" class="editor-empty" data-i18n="editorEmpty">
+              Оберіть файл у провіднику проєкту зліва або створіть новий файл.
+            </div>
+            <textarea id="editorTextarea" class="code-editor hidden" spellcheck="false"></textarea>
+          </div>
+
+          <!-- Primary Kenny Agent Pane -->
+          <div id="agentPane" class="agent-pane">
+            <div id="dropOverlay" class="drop-overlay hidden">
+              <div class="drop-overlay-box">
+                <div class="drop-overlay-icon">
+                  <span class="ui-icon ui-icon-md ui-icon-dual" aria-hidden="true">
+                    <img class="ui-icon-img ui-icon-dark" src="/icons/Pin-File-Black-Theme.png" alt="" />
+                    <img class="ui-icon-img ui-icon-light" src="/icons/Pin-File-White-Theme.png" alt="" />
+                  </span>
+                </div>
+                <div id="dropOverlayText" data-i18n="dropOverlayText">Відпустіть файли, зображення або архіви (.zip, .rar, .7z) тут</div>
+              </div>
+            </div>
+
+            <div id="chatMessages" class="chat-messages"></div>
+
+            <!-- Honest inline notice when an image is attached while a non-vision model is selected -->
+            <div id="visionNoticeBar" class="vision-notice hidden"></div>
+
+            <!-- Removable pending attachment previews -->
+            <div id="pendingAttachmentsBar" class="attachments-bar hidden"></div>
+
+            <!-- Composer Toolbar: Agent / Chat Mode Toggle -->
+            <div class="composer-toolbar">
+              <div class="row-actions">
+                <div class="mode-segmented" role="group" aria-label="Mode">
+                  <button type="button" id="modeAgentBtn" class="mode-btn active">
+                    <span class="ui-icon ui-icon-sm ui-icon-dual" aria-hidden="true">
+                      <img class="ui-icon-img ui-icon-dark" src="/icons/agent-black_theme.png" alt="" />
+                      <img class="ui-icon-img ui-icon-light" src="/icons/agent-White_theme.png" alt="" />
+                    </span>
+                    <span data-i18n="modeAgent">Агент</span>
+                  </button>
+                  <button type="button" id="modeChatBtn" class="mode-btn">
+                    <span class="ui-icon ui-icon-sm ui-icon-dual" aria-hidden="true">
+                      <img class="ui-icon-img ui-icon-dark" src="/icons/Chat-black_theme.png" alt="" />
+                      <img class="ui-icon-img ui-icon-light" src="/icons/Chat-White_theme.png" alt="" />
+                    </span>
+                    <span data-i18n="modeChat">Чат</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  id="turboModeIndicator"
+                  class="turbo-indicator hidden"
+                  title="Turbo Mode ON: terminal commands execute without asking (Blacklist still enforced). Click to configure."
+                >TURBO</button>
+                <label id="globalThinkingControl" class="toggle-pill thinking-pill" title="Enable/disable model thinking & reasoning tokens">
+                  <input type="checkbox" id="globalThinkingToggle" checked />
+                  <span data-i18n="thinkingToggleLabel">Thinking</span>
+                </label>
+              </div>
+              <span id="modeHintText" class="mode-hint"></span>
+            </div>
+
+            <!-- Non-form composer: impossible to trigger page reload -->
+            <div id="chatComposer" class="composer">
+              <input
+                type="file"
+                id="chatFileInput"
+                class="hidden"
+                multiple
+                accept="image/*,.zip,.rar,.7z,.py,.js,.mjs,.ts,.tsx,.jsx,.html,.htm,.css,.scss,.json,.md,.txt,.yaml,.yml,.xml,.c,.cpp,.cc,.h,.hpp,.cs,.gd,.java,.kt,.go,.rs,.rb,.php,.sh,.bash,.bat,.cmd,.ps1,.log,.csv,.tsv,.sql,.toml,.ini,.cfg,.vue,.svelte"
+              />
+              <button
+                type="button"
+                id="attachFileBtn"
+                class="btn btn-secondary attach-btn"
+                title="Attach files, images, or archives"
+              >
+                <span class="ui-icon ui-icon-md ui-icon-dual" aria-hidden="true">
+                  <img class="ui-icon-img ui-icon-dark" src="/icons/Pin-File-Black-Theme.png" alt="" />
+                  <img class="ui-icon-img ui-icon-light" src="/icons/Pin-File-White-Theme.png" alt="" />
+                </span>
+              </button>
+              <div class="composer-input-wrap">
+                <div id="slashAutocomplete" class="slash-autocomplete hidden" role="listbox" aria-label="Slash commands"></div>
+                <textarea
+                  id="chatInput"
+                  rows="2"
+                  placeholder="Опишіть завдання для агента Kenny... (Enter — надіслати, Shift+Enter — новий рядок)"
+                ></textarea>
+                <div class="composer-actions-inline">
+                  <button type="button" id="stopStreamBtn" class="stop-round-btn hidden" title="Stop" aria-label="Stop">
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true">
+                      <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+                    </svg>
+                  </button>
+                  <button type="button" id="sendBtn" class="send-round-btn is-hidden" title="Send (Enter)" aria-label="Send">
+                    <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="12" y1="19" x2="12" y2="5"></line>
+                      <polyline points="5 12 12 5 19 12"></polyline>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Collapsible Live Debug Mode Panel -->
+        <details id="debugPanel" class="debug-drawer hidden" open>
+          <summary class="debug-drawer-header">
+            <div class="row-actions">
+              <strong data-i18n="debugPanelTitle">🐞 Режим відлагодження (Live Debug)</strong>
+              <span id="debugCountBadge" class="badge">0</span>
+              <span id="debugErrorBadge" class="badge badge-danger hidden">0 err</span>
+            </div>
+            <div class="row-actions">
+              <select id="debugLevelFilter" class="select-input select-xs">
+                <option value="ALL">ALL</option>
+                <option value="ERROR">ERROR</option>
+                <option value="WARNING">WARNING</option>
+                <option value="INFO">INFO</option>
+                <option value="DEBUG">DEBUG</option>
+              </select>
+              <button type="button" id="refreshDebugLogsBtn" class="btn btn-secondary btn-xs" data-i18n="debugRefreshBtn">↻ Логи сервера</button>
+              <button type="button" id="clearDebugLogsBtn" class="btn btn-ghost btn-xs" data-i18n="debugClearBtn">Очистити</button>
+            </div>
+          </summary>
+          <div id="debugLogList" class="debug-log-list"></div>
+        </details>
+
+        <!-- Integrated Bottom Windows Terminal Drawer -->
+        <div id="terminalDrawer" class="terminal-drawer">
+          <div
+            id="terminalResizeHandle"
+            class="terminal-resize-handle"
+            role="separator"
+            aria-orientation="horizontal"
+            title="Drag to resize · Double-click to collapse/expand"
+          ></div>
+          <div class="terminal-drawer-header">
+            <div class="row-actions">
+              <strong data-i18n="terminalTitle">Windows-термінал</strong>
+              <span class="badge">CWD</span>
+              <code id="terminalCwd" class="term-cwd-text">...</code>
+            </div>
+            <div class="row-actions">
+              <select id="terminalShellSelect" class="select-input select-xs">
+                <option value="powershell">PowerShell</option>
+                <option value="cmd">cmd.exe</option>
+              </select>
+              <button type="button" id="sendTermToChatBtn" class="btn btn-secondary btn-xs" data-i18n="askAboutTermBtn">Надіслати вивід агенту</button>
+              <button type="button" id="clearTermBtn" class="btn btn-ghost btn-xs" data-i18n="clearBtn">Очистити</button>
+            </div>
+          </div>
+
+          <div id="terminalOutput" class="terminal-output"></div>
+
+          <div class="terminal-input-bar">
+            <span id="termPromptChevron" class="prompt-chevron">PS&gt;</span>
+            <input
+              id="terminalCmdInput"
+              type="text"
+              class="terminal-cmd-input"
+              placeholder="Команда Windows (напр. Get-ChildItem, python --version, cd ..)"
+              autocomplete="off"
+            />
+            <button type="button" id="runTermBtn" class="btn btn-primary btn-sm" data-i18n="runBtn">Виконати</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Local Models (Strict Allowlist + Quantization + Temperature/Top-P/Top-K) -->
+      <section id="view-local-models" class="view">
+        <div class="panel-header">
+          <div>
+            <h2 data-i18n="localTitle">Локальні моделі</h2>
+          </div>
+          <div class="settings-header-actions">
+            <button type="button" id="backToSettingsFromLocalBtn" class="btn btn-ghost btn-sm nav-tab" data-view="settings" data-i18n="backToSettingsBtn">← Налаштування</button>
+            <button type="button" id="backToWorkspaceFromLocalBtn" class="btn btn-ghost btn-sm nav-tab" data-view="workspace" data-i18n="backToWorkspaceBtn">← Робочий простір</button>
+          </div>
+        </div>
+
+        <!-- Default Quantization Selector (Temperature / Top-P / Min-P / Top-K live in the front panel) -->
+        <div class="card sampling-panel">
+          <div class="sampling-header">
+            <h3 data-i18n="quantLabel">Квантизація за замовчуванням</h3>
+            <span id="localParamsMsg" class="hint"></span>
+          </div>
+
+          <div class="sampling-grid">
+            <div class="form-row">
+              <label for="localQuantSelect" data-i18n="quantLabel">Квантизація за замовчуванням</label>
+              <select id="localQuantSelect" class="select-input">
+                <option value="Q4_K_S" data-i18n="quantQ4KS">Q4_K_S (Найменший розмір / найшвидша)</option>
+                <option value="Q4_K_M" selected data-i18n="quantQ4KM">Q4_K_M (Рекомендований баланс)</option>
+                <option value="Q5_K_M" data-i18n="quantQ5KM">Q5_K_M (Вища точність)</option>
+                <option value="Q6_K" data-i18n="quantQ6K">Q6_K (Дуже висока точність)</option>
+                <option value="Q8_0" data-i18n="quantQ80">Q8_0 (Максимальна якість 8-bit)</option>
+              </select>
+            </div>
+
+            <div class="form-row auto-continue-box">
+              <label class="auto-continue-toggle-row" for="localAutoContinueToggle">
+                <input type="checkbox" id="localAutoContinueToggle" checked />
+                <span class="auto-continue-title" data-i18n="autoContinueLabel">Автопродовження / генерація частинами</span>
+                <span id="localAutoContinueState" class="ctrl-state-badge is-on">ON</span>
+              </label>
+              <span class="muted auto-continue-desc" data-i18n="autoContinueDesc">
+                Автоматично продовжує довгі відповіді (до 3 частин), коли досягнуто max_tokens, без перевищення n_ctx.
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div id="localModelsGrid" class="cards-grid"></div>
+      </section>
+
+      <!-- VIEW 3: Settings -->
+      <section id="view-settings" class="view">
+        <div class="panel-header">
+          <div>
+            <h2 data-i18n="settingsTitle">Ключі API та налаштування агента</h2>
+          </div>
+          <div class="settings-header-actions">
+            <button type="button" id="openLocalModelsFromSettingsBtn" class="btn btn-secondary btn-sm nav-tab" data-view="local-models" data-i18n="navLocalModels">Локальні моделі</button>
+            <button type="button" id="backToWorkspaceFromSettingsBtn" class="btn btn-ghost btn-sm nav-tab" data-view="workspace" data-i18n="backToWorkspaceBtn">← Робочий простір</button>
+          </div>
+        </div>
+
+        <!-- System, Keys, MEGA & Local Engine Statuses -->
+        <div id="settingsStatusCard" class="settings-form card settings-status-card">
+          <div id="bootstrapStatusPill" class="runtime-badge runtime-off hidden" title="Kenny components status">⏳ …</div>
+          <div id="megaSidebarPill" class="runtime-badge runtime-off" title="MEGA Cloud status">☁️ MEGA…</div>
+          <div id="localRuntimePill" class="runtime-badge runtime-off" title="Click to re-detect local AI engine">…</div>
+          <div id="providerStatusPills" class="status-pills"></div>
+        </div>
+
+        <div id="settingsContainer" class="settings-form card">
+          <div class="form-row">
+            <label for="languageSelect" data-i18n="languageLabel">Мова інтерфейсу</label>
+            <select id="languageSelect" class="select-input">
+              <option value="uk">🇺🇦 Українська</option>
+              <option value="en">🇬🇧 English</option>
+            </select>
+          </div>
+
+          <div class="form-row">
+            <label for="uiThemeSelect" data-i18n="uiThemeLabel">Тема інтерфейсу</label>
+            <select id="uiThemeSelect" class="select-input">
+              <option value="light" data-i18n="themeLight">Світла</option>
+              <option value="dark" data-i18n="themeDark" selected>Темна</option>
+              <option value="amoled" data-i18n="themeAmoled">AMOLED</option>
+            </select>
+          </div>
+
+          <!-- Google API (AI Studio) + Key Rotation -->
+          <div class="provider-block" data-provider-block="gemini">
+            <div class="form-row">
+              <label for="geminiKeyInput"><span data-i18n="geminiKeyLabel">Ключ API Google Gemini</span> <span id="geminiKeyHint" class="hint"></span></label>
+              <div class="key-input-row">
+                <input id="geminiKeyInput" type="password" class="text-input" />
+                <button type="button" class="btn btn-secondary btn-xs key-reveal-btn" data-target="geminiKeyInput" title="Show/Hide" aria-label="Show or hide API key">👁</button>
+                <button type="button" class="btn btn-danger btn-xs key-clear-btn" data-field="gemini_api_key" data-target="geminiKeyInput" data-provider="gemini" title="Clear saved key" aria-label="Clear Google Gemini API key">×</button>
+              </div>
+            </div>
+
+            <label class="checkbox-row rotation-toggle-row">
+              <input type="checkbox" id="geminiRotationToggle" />
+              <span data-i18n="geminiRotationLabel">Enable API Key Rotation</span>
+            </label>
+
+            <div id="geminiRotationWarning" class="rotation-warning-banner hidden" role="alert">
+              <span class="rotation-warning-icon">⚠</span>
+              <span data-i18n="geminiRotationWarning">Warning: Rotating multiple API keys to bypass rate limits violates Google's Terms of Service and may result in your Google account or API keys being suspended or banned. Use at your own risk.</span>
+            </div>
+
+            <div id="geminiKeysManager" class="gemini-keys-manager hidden">
+              <div class="gemini-keys-header">
+                <span class="muted" style="font-size:11.5px;" data-i18n="geminiRotationKeysTitle">Additional Google API Keys for Rotation</span>
+                <button type="button" id="addGeminiKeyBtn" class="btn btn-secondary btn-xs" data-i18n="addGeminiKeyBtn">+ Add Key</button>
+              </div>
+              <div id="geminiKeysList" class="gemini-keys-list"></div>
+            </div>
+
+            <details class="api-help-details">
+              <summary data-i18n="apiHelpSummary">How to get an API key?</summary>
+              <div class="api-help-body">
+                <p data-i18n="apiHelpGemini">Sign in with a Google account → click Create API key → copy the key and paste it here.</p>
+                <a class="api-help-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">https://aistudio.google.com/apikey ↗</a>
+              </div>
+            </details>
+          </div>
+
+          <!-- OpenRouter -->
+          <div class="provider-block" data-provider-block="openrouter">
+            <div class="form-row">
+              <label for="openrouterKeyInput"><span data-i18n="openrouterKeyLabel">Ключ API OpenRouter</span> <span id="openrouterKeyHint" class="hint"></span></label>
+              <div class="key-input-row">
+                <input id="openrouterKeyInput" type="password" class="text-input" />
+                <button type="button" class="btn btn-secondary btn-xs key-reveal-btn" data-target="openrouterKeyInput" title="Show/Hide" aria-label="Show or hide API key">👁</button>
+                <button type="button" class="btn btn-danger btn-xs key-clear-btn" data-field="openrouter_api_key" data-target="openrouterKeyInput" data-provider="openrouter" title="Clear saved key" aria-label="Clear OpenRouter API key">×</button>
+              </div>
+            </div>
+            <details class="api-help-details">
+              <summary data-i18n="apiHelpSummary">How to get an API key?</summary>
+              <div class="api-help-body">
+                <p data-i18n="apiHelpOpenRouter">Sign in → click Create Key → give it a name and copy the key (sk-or-...).</p>
+                <a class="api-help-link" href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">https://openrouter.ai/keys ↗</a>
+              </div>
+            </details>
+          </div>
+
+          <!-- Groq -->
+          <div class="provider-block" data-provider-block="groq">
+            <div class="form-row">
+              <label for="groqKeyInput"><span data-i18n="groqKeyLabel">Groq API Key</span> <span id="groqKeyHint" class="hint"></span></label>
+              <div class="key-input-row">
+                <input id="groqKeyInput" type="password" class="text-input" />
+                <button type="button" class="btn btn-secondary btn-xs key-reveal-btn" data-target="groqKeyInput" title="Show/Hide" aria-label="Show or hide API key">👁</button>
+                <button type="button" class="btn btn-danger btn-xs key-clear-btn" data-field="groq_api_key" data-target="groqKeyInput" data-provider="groq" title="Clear saved key" aria-label="Clear Groq API key">×</button>
+              </div>
+            </div>
+            <details class="api-help-details">
+              <summary data-i18n="apiHelpSummary">How to get an API key?</summary>
+              <div class="api-help-body">
+                <p data-i18n="apiHelpGroq">Sign in to GroqCloud → open API Keys → click Create API Key and copy it (gsk_...).</p>
+                <a class="api-help-link" href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">https://console.groq.com/keys ↗</a>
+              </div>
+            </details>
+          </div>
+
+          <!-- Mistral -->
+          <div class="provider-block" data-provider-block="mistral">
+            <div class="form-row">
+              <label for="mistralKeyInput"><span data-i18n="mistralKeyLabel">Mistral API Key</span> <span id="mistralKeyHint" class="hint"></span></label>
+              <div class="key-input-row">
+                <input id="mistralKeyInput" type="password" class="text-input" />
+                <button type="button" class="btn btn-secondary btn-xs key-reveal-btn" data-target="mistralKeyInput" title="Show/Hide" aria-label="Show or hide API key">👁</button>
+                <button type="button" class="btn btn-danger btn-xs key-clear-btn" data-field="mistral_api_key" data-target="mistralKeyInput" data-provider="mistral" title="Clear saved key" aria-label="Clear Mistral API key">×</button>
+              </div>
+            </div>
+            <details class="api-help-details">
+              <summary data-i18n="apiHelpSummary">How to get an API key?</summary>
+              <div class="api-help-body">
+                <p data-i18n="apiHelpMistral">Sign in to La Plateforme → select the free/experiment plan if prompted → go to API Keys → Create new key.</p>
+                <a class="api-help-link" href="https://console.mistral.ai/api-keys" target="_blank" rel="noopener noreferrer">https://console.mistral.ai/api-keys ↗</a>
+              </div>
+            </details>
+          </div>
+
+          <!-- Cerebras -->
+          <div class="provider-block" data-provider-block="cerebras">
+            <div class="form-row">
+              <label for="cerebrasKeyInput"><span data-i18n="cerebrasKeyLabel">Cerebras API Key</span> <span id="cerebrasKeyHint" class="hint"></span></label>
+              <div class="key-input-row">
+                <input id="cerebrasKeyInput" type="password" class="text-input" />
+                <button type="button" class="btn btn-secondary btn-xs key-reveal-btn" data-target="cerebrasKeyInput" title="Show/Hide" aria-label="Show or hide API key">👁</button>
+                <button type="button" class="btn btn-danger btn-xs key-clear-btn" data-field="cerebras_api_key" data-target="cerebrasKeyInput" data-provider="cerebras" title="Clear saved key" aria-label="Clear Cerebras API key">×</button>
+              </div>
+            </div>
+            <details class="api-help-details">
+              <summary data-i18n="apiHelpSummary">How to get an API key?</summary>
+              <div class="api-help-body">
+                <p data-i18n="apiHelpCerebras">Sign in to Cerebras Cloud → navigate to API Keys in the dashboard → create and copy a new key.</p>
+                <a class="api-help-link" href="https://cloud.cerebras.ai/" target="_blank" rel="noopener noreferrer">https://cloud.cerebras.ai/ ↗</a>
+              </div>
+            </details>
+          </div>
+
+          <!-- Cloudflare Workers AI -->
+          <div class="provider-block" data-provider-block="cloudflare">
+            <div class="form-row">
+              <label for="cloudflareAccountIdInput"><span data-i18n="cloudflareAccountIdLabel">Cloudflare Account ID</span> <span id="cloudflareKeyHint" class="hint"></span></label>
+              <div class="key-input-row">
+                <input id="cloudflareAccountIdInput" type="text" class="text-input" placeholder="e.g. 0123456789abcdef0123456789abcdef" />
+                <button type="button" class="btn btn-danger btn-xs key-clear-btn" data-field="cloudflare_account_id" data-target="cloudflareAccountIdInput" data-provider="cloudflare" title="Clear Account ID" aria-label="Clear Cloudflare Account ID">×</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <label for="cloudflareTokenInput"><span data-i18n="cloudflareTokenLabel">Cloudflare API Token</span></label>
+              <div class="key-input-row">
+                <input id="cloudflareTokenInput" type="password" class="text-input" />
+                <button type="button" class="btn btn-secondary btn-xs key-reveal-btn" data-target="cloudflareTokenInput" title="Show/Hide" aria-label="Show or hide API token">👁</button>
+                <button type="button" class="btn btn-danger btn-xs key-clear-btn" data-field="cloudflare_api_token" data-target="cloudflareTokenInput" data-provider="cloudflare" title="Clear saved token" aria-label="Clear Cloudflare API token">×</button>
+              </div>
+            </div>
+            <details class="api-help-details">
+              <summary data-i18n="apiHelpSummary">How to get an API key?</summary>
+              <div class="api-help-body">
+                <p data-i18n="apiHelpCloudflare">Copy your Account ID from the dashboard URL or right sidebar → go to My Profile → API Tokens → Create Token → use the Workers AI template → paste both Account ID and API Token here.</p>
+                <a class="api-help-link" href="https://dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">https://dash.cloudflare.com/ ↗</a>
+              </div>
+            </details>
+          </div>
+
+          <!-- Z.ai (Zhipu) -->
+          <div class="provider-block" data-provider-block="zai">
+            <div class="form-row">
+              <label for="zaiKeyInput"><span data-i18n="zaiKeyLabel">Z.ai (Zhipu) API Key</span> <span id="zaiKeyHint" class="hint"></span></label>
+              <div class="key-input-row">
+                <input id="zaiKeyInput" type="password" class="text-input" />
+                <button type="button" class="btn btn-secondary btn-xs key-reveal-btn" data-target="zaiKeyInput" title="Show/Hide" aria-label="Show or hide API key">👁</button>
+                <button type="button" class="btn btn-danger btn-xs key-clear-btn" data-field="zai_api_key" data-target="zaiKeyInput" data-provider="zai" title="Clear saved key" aria-label="Clear Z.ai API key">×</button>
+              </div>
+            </div>
+            <details class="api-help-details">
+              <summary data-i18n="apiHelpSummary">How to get an API key?</summary>
+              <div class="api-help-body">
+                <p data-i18n="apiHelpZai">Sign in to Z.ai → open the API / developer console → generate and copy an API key.</p>
+                <div class="api-help-links">
+                  <a class="api-help-link" href="https://z.ai/" target="_blank" rel="noopener noreferrer">https://z.ai/ ↗</a>
+                  <a class="api-help-link" href="https://open.bigmodel.cn/usercenter/apikeys" target="_blank" rel="noopener noreferrer">API Console (open.bigmodel.cn) ↗</a>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div class="form-row">
+            <label for="cloudHistoryLimitInput" data-i18n="cloudHistoryLimitLabel">Cloud history limit (messages)</label>
+            <input id="cloudHistoryLimitInput" type="number" min="2" max="200" step="1" class="text-input" style="max-width:140px;" value="47" />
+            <span class="hint" data-i18n="cloudHistoryLimitHint">Applies to all cloud providers independently from the local model slider (default: 47).</span>
+          </div>
+
+          <div class="form-row">
+            <label for="systemPromptInput" data-i18n="systemPromptLabel">Системна інструкція агента</label>
+            <textarea id="systemPromptInput" class="text-input" rows="4"></textarea>
+          </div>
+
+          <label class="checkbox-row term-sec-toggle-row">
+            <input type="checkbox" id="desktopNotificationsToggle" checked />
+            <span data-i18n="desktopNotificationsLabel">Системні сповіщення (відповіді та запити команд)</span>
+          </label>
+
+          <div class="row-actions">
+            <span id="settingsSaveMsg" class="hint"></span>
+          </div>
+        </div>
+
+        <!-- Team Work (Planners + Executors Fallback Chains) Configuration Card -->
+        <div id="dualModeCard" class="settings-form card meta-provider-card">
+          <div class="mega-card-header">
+            <div>
+              <h3 data-i18n="dualModeTitle">Team Work (Planners + Executors)</h3>
+              <p class="muted" data-i18n="dualModeSub">Configure ordered fallback chains for Planners and Executors. If a model fails, Team Work automatically continues with the next model in that role's list.</p>
+            </div>
+          </div>
+          <div class="dual-grid">
+            <div class="form-row">
+              <label data-i18n="dualPlannerLabel">Planners (ordered fallback chain)</label>
+              <div class="meta-picker-row">
+                <select id="dualPlannerProvider" class="select-input select-sm"></select>
+                <select id="dualPlannerModel" class="select-input select-sm"></select>
+                <button type="button" id="teamPlannerAddBtn" class="btn btn-secondary btn-sm" data-i18n="switchAddBtn">+ Add</button>
+              </div>
+              <div id="teamPlannersList" class="switch-chain-list"></div>
+            </div>
+            <div class="form-row">
+              <label data-i18n="dualExecutorLabel">Executors (ordered fallback chain)</label>
+              <div class="meta-picker-row">
+                <select id="dualExecutorProvider" class="select-input select-sm"></select>
+                <select id="dualExecutorModel" class="select-input select-sm"></select>
+                <button type="button" id="teamExecutorAddBtn" class="btn btn-secondary btn-sm" data-i18n="switchAddBtn">+ Add</button>
+              </div>
+              <div id="teamExecutorsList" class="switch-chain-list"></div>
+            </div>
+          </div>
+          <p class="muted" style="font-size:11.5px;margin:6px 0;" data-i18n="teamSlashHint">
+            Tip: use /planner &lt;prompt&gt; or /executor &lt;prompt&gt; in chat to route directly to one role.
+          </p>
+          <div class="row-actions">
+            <span id="dualSaveMsg" class="hint"></span>
+          </div>
+        </div>
+
+        <!-- Switch Models (Explicit Fallback Chain) Configuration Card -->
+        <div id="switchModelsCard" class="settings-form card meta-provider-card">
+          <div class="mega-card-header">
+            <div>
+              <h3 data-i18n="switchModeTitle">Switch Models (Fallback Chain)</h3>
+              <p class="muted" data-i18n="switchModeSub">Ordered list of allowed models. Auto-switching ONLY happens when 'Switch Models' is selected as provider.</p>
+            </div>
+          </div>
+          <div class="meta-picker-row">
+            <select id="switchAddProvider" class="select-input select-sm"></select>
+            <select id="switchAddModel" class="select-input select-sm"></select>
+            <button type="button" id="switchAddBtn" class="btn btn-secondary btn-sm" data-i18n="switchAddBtn">+ Add Model</button>
+          </div>
+          <div id="switchChainList" class="switch-chain-list"></div>
+          <div class="row-actions">
+            <span id="switchSaveMsg" class="hint"></span>
+          </div>
+        </div>
+
+        <!-- Built-in Browser Automation Tool Card -->
+        <div id="browserToolCard" class="settings-form card browser-tool-card">
+          <div class="mega-card-header">
+            <div>
+              <h3 class="icon-heading"><span class="ui-icon ui-icon-md"><img src="/icons/Ethernet-Alll-Themes.png" alt="" class="ui-icon-img" aria-hidden="true" /></span><span data-i18n="browserToolTitle">Browser Automation (Playwright)</span></h3>
+              <p class="muted" data-i18n="browserToolSub">Lightweight Accessibility Tree browsing with persistent logins (.kenny/browser_profile).</p>
+            </div>
+          </div>
+
+          <label class="checkbox-row term-sec-toggle-row">
+            <input type="checkbox" id="browserToolToggle" />
+            <span data-i18n="browserToolEnableLabel">Enable Browser Tool</span>
+          </label>
+
+          <label class="checkbox-row term-sec-toggle-row">
+            <input type="checkbox" id="browserHeadlessToggle" />
+            <span data-i18n="browserHeadlessLabel">Headless Mode (hide browser window)</span>
+          </label>
+
+          <p class="muted" style="font-size:11.5px;margin:0;" data-i18n="browserToolNote">
+            Default Headless OFF lets you watch Chromium live and solve CAPTCHAs or sign in manually. Destructive actions require confirmation unless Turbo Mode is enabled.
+          </p>
+        </div>
+
+        <!-- Terminal Security (Turbo Mode, Blacklist, Whitelist) -->
+        <div id="terminalSecurityCard" class="settings-form card term-sec-card">
+          <div class="mega-card-header">
+            <div>
+              <h3 class="icon-heading">
+                <span class="ui-icon ui-icon-md ui-icon-dual" aria-hidden="true">
+                  <img class="ui-icon-img ui-icon-dark" src="/icons/Protection-Black-theme.png" alt="" />
+                  <img class="ui-icon-img ui-icon-light" src="/icons/Protection-White-theme.png" alt="" />
+                </span>
+                <span data-i18n="termSecTitle">Безпека терміналу</span>
+              </h3>
+              <p class="muted" data-i18n="termSecSub">Керування дозволами AI-агента на виконання команд у терміналі.</p>
+            </div>
+            <span id="terminalTurboWarnBadge" class="turbo-warn-badge hidden" data-i18n="termTurboWarnBadge">Турбо увімкнено</span>
+          </div>
+
+          <label class="checkbox-row term-sec-toggle-row">
+            <input type="checkbox" id="terminalTurboToggle" />
+            <span data-i18n="termTurboLabel">Режим Турбо (виконувати команди без запиту)</span>
+          </label>
+
+          <div class="form-row">
+            <label for="terminalBlacklistInput">
+              <span data-i18n="termBlacklistLabel">Чорний список команд (Blacklist)</span>
+              <span class="hint" data-i18n="termBlacklistNote">Діє завжди, навіть у режимі Турбо</span>
+            </label>
+            <textarea
+              id="terminalBlacklistInput"
+              class="text-input mono-textarea"
+              rows="4"
+              spellcheck="false"
+              placeholder="rm -rf /&#10;format &#10;shutdown"
+            ></textarea>
+          </div>
+
+          <label class="checkbox-row term-sec-toggle-row">
+            <input type="checkbox" id="terminalWhitelistToggle" />
+            <span data-i18n="termWhitelistToggleLabel">Увімкнути білий список (виконувати лише дозволені команди)</span>
+          </label>
+
+          <div class="form-row">
+            <label for="terminalWhitelistInput" data-i18n="termWhitelistLabel">Білий список дозволених команд (Whitelist)</label>
+            <textarea
+              id="terminalWhitelistInput"
+              class="text-input mono-textarea"
+              rows="4"
+              spellcheck="false"
+              placeholder="python&#10;pip&#10;git status&#10;dir&#10;pytest"
+            ></textarea>
+          </div>
+
+          <div class="row-actions">
+            <span id="terminalSecurityMsg" class="hint"></span>
+          </div>
+        </div>
+
+        <!-- MEGA Cloud Sync & Storage (Sandboxed to /KennyWorkstation/) -->
+        <div id="megaSettingsCard" class="settings-form card mega-card">
+          <div class="mega-card-header">
+            <div>
+              <h3 data-i18n="megaTitle">☁️ MEGA Cloud (Синхронізація та сховище)</h3>
+              <p class="muted" data-i18n="megaSub">Ізольована робоча папка /KennyWorkstation/ через локальний MEGAcmd.</p>
+            </div>
+            <button type="button" id="megaRefreshBtn" class="btn btn-ghost btn-xs" title="Refresh MEGA">↻</button>
+          </div>
+
+          <!-- State 1: MEGAcmd Not Installed -->
+          <div id="megaNotInstalledBox" class="mega-state-box hidden">
+            <p class="mega-warn-text" data-i18n="megaNotInstalledMsg">
+              MEGAcmd не знайдено на цьому комп'ютері. Встановіть MEGAcmd, щоб увімкнути синхронізацію хмари MEGA.
+            </p>
+            <code id="megaInstallHintCmd" class="mega-hint-code"></code>
+            <div class="row-actions" style="margin-top:8px;">
+              <a id="megaInstallLink" class="btn btn-primary btn-xs" href="https://mega.io/cmd" target="_blank" rel="noopener" data-i18n="megaDownloadBtn">Завантажити MEGAcmd ↗</a>
+              <button type="button" id="megaRecheckBtn" class="btn btn-secondary btn-xs" data-i18n="megaRecheckBtn">↻ Перевірити знову</button>
+            </div>
+          </div>
+
+          <!-- State 2: Not Logged In -->
+          <div id="megaLoginBox" class="mega-state-box hidden">
+            <div class="mega-security-note" data-i18n="megaPasswordNote">
+              🔒 Пароль не зберігається в Kenny — використовується локальна сесія MEGAcmd
+            </div>
+            <div class="form-row">
+              <label for="megaEmailInput" data-i18n="megaEmailLabel">Email MEGA</label>
+              <input id="megaEmailInput" type="email" class="text-input" autocomplete="username" placeholder="you@example.com" />
+            </div>
+            <div class="form-row">
+              <label for="megaPasswordInput" data-i18n="megaPasswordLabel">Пароль MEGA</label>
+              <input id="megaPasswordInput" type="password" class="text-input" autocomplete="current-password" />
+            </div>
+            <div id="mega2faRow" class="form-row">
+              <label for="megaMfaInput" data-i18n="megaMfaLabel">Код 2FA (необов'язково)</label>
+              <input id="megaMfaInput" type="text" class="text-input" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" />
+            </div>
+            <div id="megaLoginError" class="error-inline hidden"></div>
+            <div class="row-actions">
+              <button type="button" id="megaLoginBtn" class="btn btn-primary btn-sm" data-i18n="megaLoginBtn">Увійти в MEGA</button>
+            </div>
+          </div>
+
+          <!-- State 3: Logged In -->
+          <div id="megaConnectedBox" class="mega-state-box hidden">
+            <div class="mega-account-row">
+              <div class="mega-account-meta">
+                <span class="badge mega-connected-badge">● <span id="megaAccountEmail">—</span></span>
+                <code id="megaSandboxBadge" class="mega-sandbox-pill">/KennyWorkstation/</code>
+              </div>
+              <button type="button" id="megaLogoutBtn" class="btn btn-ghost btn-xs" data-i18n="megaLogoutBtn">Вийти</button>
+            </div>
+
+            <!-- Live Storage Quota Bar -->
+            <div class="mega-quota-box">
+              <div class="mega-quota-header">
+                <span data-i18n="megaQuotaTitle">Сховище MEGA</span>
+                <span id="megaQuotaText" class="mega-quota-text">—</span>
+              </div>
+              <div class="progress-track mega-quota-track">
+                <div id="megaQuotaFill" class="progress-fill" style="width:0%"></div>
+              </div>
+            </div>
+
+            <!-- Workspace Sync Controls -->
+            <div class="mega-sync-row">
+              <button type="button" id="megaSyncNowBtn" class="btn btn-primary btn-sm icon-btn-inline">
+                <span class="ui-icon ui-icon-sm ui-icon-dual" aria-hidden="true">
+                  <img class="ui-icon-img ui-icon-dark" src="/icons/Reload_or_Sync_Black-theme.png" alt="" />
+                  <img class="ui-icon-img ui-icon-light" src="/icons/Reload_or_Sync_White-theme.png" alt="" />
+                </span>
+                <span id="megaSyncNowBtnLabel" data-i18n="megaSyncProjectBtn">Синхронізувати поточний проєкт</span>
+              </button>
+              <span id="megaSyncMsg" class="hint"></span>
+            </div>
+            <div id="megaSyncList" class="mega-sync-list"></div>
+          </div>
+        </div>
+
+        <!-- Automatic Dependency Bootstrapper Card -->
+        <div id="bootstrapSettingsCard" class="settings-form card bootstrap-card">
+          <div class="mega-card-header">
+            <div>
+              <h3 class="icon-heading">
+                <span class="ui-icon ui-icon-md" aria-hidden="true">
+                  <img class="ui-icon-img" src="/icons/Components-All-themes.png" alt="" />
+                </span>
+                <span data-i18n="bootstrapTitle">Компоненти системи (Bootstrapper)</span>
+              </h3>
+              <p class="muted" data-i18n="bootstrapSub">Автоматична перевірка Python-пакетів, Playwright Chromium та llama-server.</p>
+            </div>
+            <button type="button" id="bootstrapRecheckBtn" class="btn btn-secondary btn-xs icon-btn-inline">
+              <span class="ui-icon ui-icon-sm ui-icon-dual" aria-hidden="true">
+                <img class="ui-icon-img ui-icon-dark" src="/icons/Reload_or_Sync_Black-theme.png" alt="" />
+                <img class="ui-icon-img ui-icon-light" src="/icons/Reload_or_Sync_White-theme.png" alt="" />
+              </span>
+              <span data-i18n="bootstrapRecheckBtn">Перевірити / Відновити</span>
+            </button>
+          </div>
+          <div id="bootstrapComponentsList" class="bootstrap-comp-list"></div>
+          <div id="bootstrapWarningsBox" class="error-inline hidden"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Create / Open Project Modal -->
+  <div id="projectModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3 data-i18n="modalProjectTitle">Створити або відкрити проєкт</h3>
+      <div class="form-row">
+        <label for="modalProjectName" data-i18n="modalProjectName">Назва проєкту</label>
+        <input id="modalProjectName" type="text" class="text-input" />
+      </div>
+      <div class="form-row">
+        <label for="modalProjectPath" data-i18n="modalProjectPath">Шлях до папки проєкту на Windows</label>
+        <div class="path-picker-row">
+          <input id="modalProjectPath" type="text" class="text-input" />
+          <button type="button" id="browseProjectFolderBtn" class="btn btn-secondary btn-sm" data-i18n="browseFolderBtn">📁 Обрати...</button>
+        </div>
+      </div>
+      <label class="checkbox-row">
+        <input id="modalCreateMissing" type="checkbox" checked />
+        <span data-i18n="modalCreateMissing">Створити папку, якщо вона ще не існує</span>
+      </label>
+      <div id="modalProjectError" class="error-inline hidden"></div>
+      <div class="row-actions" style="justify-content:flex-end;margin-top:12px;">
+        <button type="button" id="cancelProjectModalBtn" class="btn btn-ghost btn-sm" data-i18n="cancelBtn">Скасувати</button>
+        <button type="button" id="confirmCreateProjectBtn" class="btn btn-primary btn-sm" data-i18n="createOpenBtn">Створити / Відкрити</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- "Що вміє Kenny" / "What Kenny Can Do" Showcase Modal -->
+  <div id="capabilitiesModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="capabilitiesModalTitle">
+    <div class="modal-card capabilities-modal-card">
+      <div class="modal-header-row">
+        <div>
+          <h3 id="capabilitiesModalTitle" data-i18n="capModalTitle">Що вміє Kenny</h3>
+          <p class="muted capabilities-subtitle" data-i18n="capModalSubtitle">
+            Ваш зручний помічник для роботи з проєктами, документами та ідеями в одному вікні.
+          </p>
+        </div>
+        <button type="button" id="closeCapabilitiesXBtn" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <div class="capabilities-grid">
+        <div class="capability-item">
+          <div class="capability-icon">📁</div>
+          <div>
+            <strong data-i18n="capFilesTitle">Робота з файлами та кодом</strong>
+            <p data-i18n="capFilesDesc">Допомагає створювати, переглядати та обережно редагувати файли прямо у вашому проєкті.</p>
+          </div>
+        </div>
+
+        <div class="capability-item">
+          <div class="capability-icon">📊</div>
+          <div>
+            <strong data-i18n="capOfficeTitle">Word, Excel та PowerPoint</strong>
+            <p data-i18n="capOfficeDesc">Створює й читає нативні документи .docx, таблиці .xlsx із формулами та презентації .pptx без встановленого MS Office, а кнопка Open відкриває їх у десктопних програмах.</p>
+          </div>
+        </div>
+
+        <div class="capability-item">
+          <div class="capability-icon">🌐</div>
+          <div>
+            <strong data-i18n="capBrowserTitle">Автоматизація браузера (Playwright)</strong>
+            <p data-i18n="capBrowserDesc">Відкриває сайти, читає компактні знімки Accessibility Tree, клікає елементи, заповнює форми та зберігає сесії входу.</p>
+          </div>
+        </div>
+
+        <div class="capability-item">
+          <div class="capability-icon">🎨</div>
+          <div>
+            <strong data-i18n="capRenderTitle">Оформлені пости, картки та PDF</strong>
+            <p data-i18n="capRenderDesc">Перетворює ваші ідеї на готові зображення (PNG/JPG) та акуратні документи у форматі PDF офлайн.</p>
+          </div>
+        </div>
+
+        <div class="capability-item">
+          <div class="capability-icon">☁️</div>
+          <div>
+            <strong data-i18n="capCloudTitle">Хмарна синхронізація та збереження</strong>
+            <p data-i18n="capCloudDesc">Зберігає й завантажує файли з захищеної папки в MEGA та синхронізує проєкт між пристроями (видалення завжди потребує підтвердження).</p>
+          </div>
+        </div>
+
+        <div class="capability-item">
+          <div class="capability-icon">💻</div>
+          <div>
+            <strong data-i18n="capTerminalTitle">Термінал, SSH та Team Work</strong>
+            <p data-i18n="capTerminalDesc">Запускає локальні команди PowerShell/CMD і віддалені Linux-команди через ssh_run, а режим Team Work об'єднує Планувальників і Виконавців із резервним перемиканням.</p>
+          </div>
+        </div>
+
+        <div class="capability-item">
+          <div class="capability-icon">⚡</div>
+          <div>
+            <strong data-i18n="capModelsTitle">Локальні та хмарні моделі</strong>
+            <p data-i18n="capModelsDesc">Працює з Google Gemini, OpenRouter, Groq, Mistral, Cerebras, Cloudflare Workers AI, Z.ai та локальними GGUF-моделями.</p>
+          </div>
+        </div>
+
+        <div class="capability-item">
+          <div class="capability-icon">📝</div>
+          <div>
+            <strong data-i18n="capContinueTitle">Безперервні довгі відповіді</strong>
+            <p data-i18n="capContinueDesc">Сам акуратно продовжує великі тексти чи код, якщо вони не поміщаються в один крок.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="row-actions" style="justify-content:flex-end;margin-top:6px;">
+        <button type="button" id="closeCapabilitiesBtn" class="btn btn-primary btn-sm" data-i18n="capCloseBtn">Зрозуміло</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Safe Remove Project Confirmation Modal (never deletes PC folder) -->
+  <div id="removeProjectModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="removeProjectModalTitle">
+    <div class="modal-card">
+      <div class="modal-header-row">
+        <h3 id="removeProjectModalTitle" data-i18n="removeProjectModalTitle">Видалити проєкт зі списку?</h3>
+        <button type="button" id="closeRemoveProjectXBtn" class="icon-btn" aria-label="Закрити">×</button>
+      </div>
+      <p id="removeProjectConfirmMsg" class="remove-project-msg"></p>
+      <code id="removeProjectPathPreview" class="mega-hint-code"></code>
+      <div id="removeProjectError" class="error-inline hidden"></div>
+      <div class="row-actions" style="justify-content:flex-end;margin-top:8px;">
+        <button type="button" id="cancelRemoveProjectBtn" class="btn btn-ghost btn-sm" data-i18n="cancelBtn">Скасувати</button>
+        <button type="button" id="confirmRemoveProjectBtn" class="btn btn-danger btn-sm" data-i18n="removeProjectConfirmBtn">Видалити зі списку</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/i18n.js?v=20261228c"></script>
+  <script src="/static/codeblocks.js?v=20261228c"></script>
+  <script src="/static/app.js?v=20261228c"></script>
+</body>
+</html>
