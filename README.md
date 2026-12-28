@@ -45,6 +45,13 @@ A fast, self-contained AI agent environment with terminal, code editor, Office d
 > **First-run notice.** On Windows, `KennySetup.exe` is unsigned, so Windows SmartScreen may show a warning on first launch (`More info` → `Run anyway`). All Python packages, Playwright Chromium, and the official `llama-server` binary are downloaded automatically on first startup when online (except optional **MEGAcmd**).
 
 > [!WARNING]
+> **Early Alpha Notice (`v0.1.0-alpha`)**
+> Kenny is in active early development. You may run into bugs, unexpected agent behavior, or breaking changes between updates.
+> Agent mode can execute terminal commands and control a browser — keep confirmations enabled if you are testing unfamiliar tasks.
+>
+> **Found a bug?** Please report it via **[GitHub Issues](https://github.com/LowP0lyMan/Kenny-Workstation/issues/new?template=bug_report.md)** and include the steps to reproduce, the model/provider you used, and any error output (with API keys removed).
+
+> [!WARNING]
 > **API keys & rotation.** All API keys are stored strictly locally in `.kenny/config.json`. Optional Google API key rotation is **OFF** by default — enabling it to bypass rate limits may violate Google's Terms of Service. Use at your own risk.
 
 ---
