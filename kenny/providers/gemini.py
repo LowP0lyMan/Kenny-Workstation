@@ -17,7 +17,9 @@ import traceback
 from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx
 from google import genai
+from google.genai import types
 
 from ..debug import is_debug_enabled, record_debug, redact_secret
 from ..models import ChatMessage, ModelInfo
@@ -106,13 +108,30 @@ FREE_GEMINI_MODELS: list[ModelInfo] = [
 
 FREE_GEMINI_MODEL_IDS: frozenset[str] = frozenset(m.id for m in FREE_GEMINI_MODELS)
 
-# Granular deadlines distinguishing silent connections vs. active thinking/streaming
-GEMINI_HTTP_TIMEOUT_MS = 120_000
-CONNECT_DEADLINE_S = 45.0           # Max wait for initial HTTP status & response headers
-SILENT_BEFORE_FIRST_EVENT_S = 90.0  # Max wait after HTTP 200 with 0 SSE events received
+# Split HTTP timeouts for Google Gemini API:
+# - connect=10s / pool=10s: fail fast and trigger fallback if API is unreachable
+# - read=180s: allow thinking models and long responses to complete without 45s cutoffs
+# - write=30s: reasonable upload deadline for multimodal/large prompts
+GEMINI_CONNECT_TIMEOUT_S = 10.0
+GEMINI_READ_TIMEOUT_S = 180.0
+GEMINI_WRITE_TIMEOUT_S = 30.0
+GEMINI_POOL_TIMEOUT_S = 10.0
+GEMINI_HTTP_TIMEOUT = httpx.Timeout(
+    connect=GEMINI_CONNECT_TIMEOUT_S,
+    read=GEMINI_READ_TIMEOUT_S,
+    write=GEMINI_WRITE_TIMEOUT_S,
+    pool=GEMINI_POOL_TIMEOUT_S,
+)
+
+# Granular deadlines distinguishing silent connections vs. active thinking/streaming.
+# Outer wait for initial response headers uses GEMINI_READ_TIMEOUT_S (180s) because
+# thinking models may hold headers while thinking server-side; TCP/TLS connect errors
+# still fail fast at 10s via GEMINI_HTTP_TIMEOUT.
+CONNECT_DEADLINE_S = GEMINI_READ_TIMEOUT_S
+SILENT_BEFORE_FIRST_EVENT_S = GEMINI_READ_TIMEOUT_S
 IDLE_BETWEEN_EVENTS_S = 60.0        # Max silence once SSE events are actively flowing
-THINKING_IDLE_DEADLINE_S = 120.0    # Max silence between thinking chunks while model is actively thinking
-TOTAL_STREAM_DEADLINE_S = 300.0     # Overall stream ceiling
+THINKING_IDLE_DEADLINE_S = GEMINI_READ_TIMEOUT_S
+TOTAL_STREAM_DEADLINE_S = 600.0     # Overall stream ceiling
 HEARTBEAT_INTERVAL_S = 2.0
 
 
@@ -377,7 +396,10 @@ class GeminiProvider(BaseProvider):
             )
         return genai.Client(
             api_key=chosen_key,
-            http_options={"timeout": GEMINI_HTTP_TIMEOUT_MS},
+            http_options=types.HttpOptions(
+                client_args={"timeout": GEMINI_HTTP_TIMEOUT},
+                async_client_args={"timeout": GEMINI_HTTP_TIMEOUT},
+            ),
         )
 
     async def list_models(self) -> list[ModelInfo]:
@@ -730,7 +752,9 @@ class GeminiProvider(BaseProvider):
                 retry_sleep_s = 0.0
 
                 try:
-                    create_task = asyncio.create_task(client.aio.interactions.create(**kwargs))
+                    create_task = asyncio.create_task(
+                        client.aio.interactions.create(**kwargs, timeout=GEMINI_HTTP_TIMEOUT)
+                    )
                     async for kind, payload in _next_event_with_heartbeat(create_task, stage="connect"):
                         if kind == "heartbeat":
                             yield payload

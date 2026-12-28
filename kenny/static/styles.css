@@ -3010,3 +3010,14 @@ body[data-theme="amoled"] {
 .stop-round-btn svg {
   display: block;
 }
+
+.settings-version-footer {
+  margin-top: 18px;
+  padding: 8px 4px 14px;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  opacity: 0.78;
+  user-select: text;
+}
