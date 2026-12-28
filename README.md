@@ -45,7 +45,7 @@ A fast, self-contained AI agent environment with terminal, code editor, Office d
 > **First-run notice.** On Windows, `KennySetup.exe` is unsigned, so Windows SmartScreen may show a warning on first launch (`More info` → `Run anyway`). All Python packages, Playwright Chromium, and the official `llama-server` binary are downloaded automatically on first startup when online (except optional **MEGAcmd**).
 
 > [!WARNING]
-> **Early Alpha Notice (`v0.1.0-alpha`)**
+> **Early Alpha Notice**
 > Kenny is in active early development. You may run into bugs, unexpected agent behavior, or breaking changes between updates.
 > Agent mode can execute terminal commands and control a browser — keep confirmations enabled if you are testing unfamiliar tasks.
 >
