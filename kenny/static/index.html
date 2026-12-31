@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=20261228d" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261231f" />
 </head>
 <body>
   <div id="appShell" class="app-shell">
@@ -129,10 +129,6 @@
         </div>
 
         <div class="topbar-actions">
-          <label class="toggle-pill debug-pill" title="Debug Mode: live LLM raw chunks, HTTP status, stack traces & errors">
-            <input type="checkbox" id="debugModeToggle" />
-            <span data-i18n="debugModeLabel">Debug</span>
-          </label>
           <button type="button" id="toggleEditorBtn" class="btn btn-secondary btn-sm" data-i18n="toggleEditor">Редактор</button>
           <button type="button" id="toggleTerminalBtn" class="btn btn-secondary btn-sm active-toggle" data-i18n="toggleTerminal">Термінал</button>
         </div>
@@ -627,6 +623,11 @@
             <span data-i18n="desktopNotificationsLabel">Системні сповіщення (відповіді та запити команд)</span>
           </label>
 
+          <label class="checkbox-row term-sec-toggle-row debug-settings-row" title="Debug Mode: live LLM raw chunks, HTTP status, stack traces & errors">
+            <input type="checkbox" id="debugModeToggle" />
+            <span data-i18n="debugModeLabel">Debug</span>
+          </label>
+
           <div class="row-actions">
             <span id="settingsSaveMsg" class="hint"></span>
           </div>
@@ -872,7 +873,7 @@
           <div id="bootstrapWarningsBox" class="error-inline hidden"></div>
         </div>
 
-        <div id="settingsVersionFooter" class="settings-version-footer">v0.1.1-a</div>
+        <div id="settingsVersionFooter" class="settings-version-footer">v0.1.2</div>
       </section>
     </main>
   </div>
