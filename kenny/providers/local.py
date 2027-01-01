@@ -47,6 +47,7 @@ from ..local_models import (
     parse_local_model_id,
     validate_allowed_model_id,
 )
+from ..model_downloader import ChecksumMismatchError, verify_model_file_checksum
 from ..models import ChatMessage, ModelInfo
 from .base import BaseProvider, ProviderError
 
@@ -90,9 +91,22 @@ def trim_openai_messages_to_token_budget(
     def _total(items: list[dict[str, str]]) -> int:
         return sum(_estimate_message_tokens(str(m.get("content") or "")) for m in items)
 
+    # Preserve the current active agent run (from the last real user message onward)
+    last_real_user_idx = 0
+    for idx in range(len(convo_msgs) - 1, -1, -1):
+        m = convo_msgs[idx]
+        if m.get("role") == "user" and not str(m.get("content") or "").lstrip().startswith("<kenny_tool_result"):
+            last_real_user_idx = idx
+            break
+
     trimmed_count = 0
-    while len(convo_msgs) > 1 and _total(sys_msgs) + _total(convo_msgs) > prompt_budget:
+    while (
+        last_real_user_idx > 0
+        and len(convo_msgs) > 1
+        and _total(sys_msgs) + _total(convo_msgs) > prompt_budget
+    ):
         convo_msgs.pop(0)
+        last_real_user_idx -= 1
         trimmed_count += 1
 
     result = [*sys_msgs, *convo_msgs]
@@ -865,13 +879,32 @@ class LlamaServerManager:
         n_ctx: int = DEFAULT_N_CTX,
         n_gpu_layers: int = DEFAULT_N_GPU_LAYERS,
         startup_timeout_s: float = 120.0,
+        expected_sha256: str | None = None,
+        expected_sha256_prefix: str | None = None,
+        model_display_name: str | None = None,
     ) -> int:
-        """Ensure llama-server.exe is installed, running with model_path, and /health returns HTTP 200."""
+        """Ensure llama-server.exe is installed, verified via SHA-256 on open, running, and healthy."""
         resolved_model = model_path.resolve()
         if not resolved_model.is_file():
             raise ProviderError(f"Local GGUF model file not found: {resolved_model}")
 
         async with self._get_lock():
+            try:
+                await asyncio.to_thread(
+                    verify_model_file_checksum,
+                    resolved_model,
+                    expected_sha256=expected_sha256,
+                    expected_sha256_prefix=expected_sha256_prefix,
+                    display_name=model_display_name or resolved_model.name,
+                    context="model open",
+                )
+            except ChecksumMismatchError as exc:
+                if self._loaded_model_path == resolved_model:
+                    self.stop()
+                self._state = "error"
+                self._last_error = str(exc)
+                raise ProviderError(str(exc)) from exc
+
             await self.ensure_binary()
 
             # Reuse running server if it already has this exact model loaded and passes /health
@@ -1012,16 +1045,21 @@ class LlamaServerManager:
     ) -> int | None:
         """If any allowlisted GGUF model is already downloaded, ensure binary + start llama-server.exe."""
         target_path: Path | None = None
+        target_variant: Any = None
         for mid in ALLOWED_LOCAL_MODELS:
             resolved = model_manager.resolve_downloaded_path(mid, preferred_quantization)
             if resolved is not None:
-                target_path, _ = resolved
+                target_path, target_variant = resolved
                 break
         if target_path is None:
             logger.info("[Local] Startup warmup skipped (no downloaded local .gguf models yet).")
             return None
         try:
-            return await self.ensure_running(target_path)
+            return await self.ensure_running(
+                target_path,
+                expected_sha256=(getattr(target_variant, "sha256", "") or None),
+                expected_sha256_prefix=(getattr(target_variant, "sha256_prefix", "") or None),
+            )
         except Exception as exc:
             logger.warning("[Local] Startup warmup failed for %s: %s", target_path.name, exc)
             return None
@@ -1104,6 +1142,11 @@ def get_default_server_manager() -> LlamaServerManager:
     return _DEFAULT_SERVER_MANAGER
 
 
+def _local_model_supports_reasoning(base_id: str) -> bool:
+    low = str(base_id or "").lower()
+    return any(tok in low for tok in ("qwen3", "deepseek-r1", "gemma-4", "thinking", "reason"))
+
+
 class LocalProvider(BaseProvider):
     """Local GGUF inference routed through Kenny's managed llama-server OpenAI SSE endpoint."""
 
@@ -1116,7 +1159,7 @@ class LocalProvider(BaseProvider):
         model_manager: LocalModelManager,
         server_manager: LlamaServerManager | None = None,
         quantization: str = DEFAULT_QUANTIZATION,
-        temperature: float = 0.7,
+        temperature: float = 0.25,
         top_p: float = 0.9,
         min_p: float = 0.05,
         top_k: int = 40,
@@ -1130,7 +1173,8 @@ class LocalProvider(BaseProvider):
         self.server_manager = server_manager or get_default_server_manager()
         self.quantization = (quantization or DEFAULT_QUANTIZATION).strip().upper()
         self.temperature = float(temperature)
-        self.top_p = float(top_p)
+        raw_top_p = float(top_p)
+        self.top_p = 0.9 if raw_top_p <= 0.04 else raw_top_p
         self.min_p = float(min_p)
         self.top_k = int(top_k)
         self.n_ctx = int(n_ctx)
@@ -1166,6 +1210,7 @@ class LocalProvider(BaseProvider):
                         "file_size": entry["file_size"],
                         "downloaded": True,
                         "is_allowlisted": entry["is_allowlisted"],
+                        "supports_reasoning": _local_model_supports_reasoning(base_id),
                         "temperature": self.temperature,
                         "top_p": self.top_p,
                         "min_p": self.min_p,
@@ -1180,20 +1225,24 @@ class LocalProvider(BaseProvider):
         for mid, spec in ALLOWED_LOCAL_MODELS.items():
             if mid in bases_with_downloads:
                 continue
+            display_quant = (
+                self.quantization if self.quantization in spec.variants else spec.quantization
+            )
             items.append(
                 ModelInfo(
-                    id=make_local_model_id(spec.id, self.quantization),
-                    name=f"{spec.display_name} ({self.quantization} · Not Downloaded)",
+                    id=make_local_model_id(spec.id, display_quant),
+                    name=f"{spec.display_name} ({display_quant} · Not Downloaded)",
                     provider="local",
                     description=spec.description,
                     available=False,
                     supports_vision=False,
                     metadata={
                         "base_model_id": spec.id,
-                        "quantization": self.quantization,
+                        "quantization": display_quant,
                         "downloaded": False,
                         "downloaded_quantizations": [],
-                        "selected_quantization": self.quantization,
+                        "selected_quantization": display_quant,
+                        "supports_reasoning": _local_model_supports_reasoning(spec.id),
                         "temperature": self.temperature,
                         "top_p": self.top_p,
                         "min_p": self.min_p,
@@ -1228,7 +1277,7 @@ class LocalProvider(BaseProvider):
             )
             raise ProviderError(
                 f"Local model '{display_label}' ({requested_quant or self.quantization}) is not downloaded yet. "
-                f"Download it in one click on the 'Local Models (4)' tab first."
+                f"Download it in one click on the 'Local Models' tab first."
             )
         local_path, resolved_variant = resolved
         model_log_id = make_local_model_id(base_id, resolved_variant.quantization)
@@ -1236,12 +1285,20 @@ class LocalProvider(BaseProvider):
         debug_on = is_debug_enabled()
         started_at = time.monotonic()
 
-        # Ensure llama-server.exe is downloaded, launched with this model, and passes /health (HTTP 200)
+        # Ensure llama-server.exe is downloaded, model passes SHA-256 on open, launched, and passes /health (HTTP 200)
+        display_label = (
+            ALLOWED_LOCAL_MODELS[base_id].display_name
+            if base_id in ALLOWED_LOCAL_MODELS
+            else base_id
+        )
         start_task = asyncio.create_task(
             self.server_manager.ensure_running(
                 local_path,
                 n_ctx=self.n_ctx,
                 n_gpu_layers=self.n_gpu_layers,
+                expected_sha256=(getattr(resolved_variant, "sha256", "") or None),
+                expected_sha256_prefix=(getattr(resolved_variant, "sha256_prefix", "") or None),
+                model_display_name=f"{display_label} ({resolved_variant.quantization})",
             )
         )
         while not start_task.done():
@@ -1318,6 +1375,7 @@ class LocalProvider(BaseProvider):
             "min_p": self.min_p,
             "top_k": self.top_k,
             "max_tokens": effective_max_tokens,
+            "stop": ["<kenny_tool_result", "</kenny_tool_result>"],
             "reasoning_budget": reasoning_budget,
             "chat_template_kwargs": {"enable_thinking": not effective_disable_thinking},
         }

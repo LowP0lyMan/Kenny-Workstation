@@ -159,6 +159,7 @@ class SessionStore:
         thinking: str | None = None,
         attachments: list[Any] | None = None,
         apply_target_path: str | None = None,
+        run_summary: dict[str, Any] | None = None,
         previous_interaction_id: str | None = None,
     ) -> SessionData | None:
         """Update an existing persisted message in-place (used for streaming/final/error writes)."""
@@ -180,6 +181,8 @@ class SessionStore:
             msg.attachments = attachments
         if apply_target_path is not None:
             msg.apply_target_path = apply_target_path
+        if run_summary is not None:
+            msg.run_summary = run_summary
         if previous_interaction_id:
             session.previous_interaction_id = previous_interaction_id
         return self.save(session)

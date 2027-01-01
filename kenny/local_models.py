@@ -1,16 +1,19 @@
 """Strict allowlist and one-click downloader for local GGUF models with quantization options.
 
 IMPORTANT SECURITY & POLICY INVARIANT:
-Only the four explicitly approved models may ever be downloaded:
-  1. Gemma 3 4B    (id: "gemma-3-4b")
-  2. Qwen3.5-4B    (id: "qwen3.5-4b")
-  3. Qwen3 8B      (id: "qwen3-8b")
-  4. Llama 3.2 3B  (id: "llama-3.2-3b")
+Only the seven explicitly approved models may ever be downloaded:
+  1. Gemma 3 4B                  (id: "gemma-3-4b")
+  2. Qwen3.5-4B                  (id: "qwen3.5-4b")
+  3. Qwen3 8B                    (id: "qwen3-8b")
+  4. Llama 3.2 3B                (id: "llama-3.2-3b")
+  5. Granite 3.1 3B-A800M        (id: "granite-3.1-3b-a800m", Q4_K_M only)
+  6. LFM2.5-8B-A1B               (id: "lfm2.5-8b-a1b", Q4_K_M only)
+  7. Gemma 4 E2B Instruct        (id: "gemma-4-e2b-it", Q4_K_M only)
 
-Each of these 4 models has an immutable map of verified GGUF quantizations
-(Q4_K_S, Q4_K_M, Q5_K_M, Q6_K, Q8_0) with exact Hugging Face filenames, sizes,
-and SHA-256 prefixes. Any request to download any other model ID, quantization,
-repository, filename, or URL is strictly rejected with ModelNotAllowedError.
+Each model has an immutable map of verified GGUF quantizations (with exact
+Hugging Face filenames, sizes, and SHA-256 prefixes/digests). Any request to
+download any other model ID, quantization, repository, filename, or URL is
+strictly rejected with ModelNotAllowedError.
 
 Each downloaded quantization variant is exposed as a distinct model ID
 (e.g. `qwen3-8b:Q4_K_M` vs. `qwen3-8b:IQ4_XS`) across scanning, listing,
@@ -20,9 +23,8 @@ selection, loading in `llama-server`, and deletion.
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import logging
 import re
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -31,6 +33,18 @@ from typing import Any
 import httpx
 
 from .config import MODELS_DIR, ensure_dirs
+from .model_downloader import (
+    ChecksumMismatchError,
+    DownloadCancelledError,
+    DownloadIntegrityError,
+    checksum_path_for,
+    compute_sha256,
+    download_file_resumable,
+    meta_path_for,
+    part_path_for,
+)
+
+logger = logging.getLogger("kenny.local_models")
 
 
 class ModelNotAllowedError(ValueError):
@@ -90,6 +104,43 @@ class QuantVariant:
     filename: str
     expected_bytes: int
     sha256_prefix: str
+    sha256: str = ""
+
+
+MODEL_TAG_DEFS: MappingProxyType[str, dict[str, str]] = MappingProxyType(
+    {
+        "MoE": {
+            "name": "MoE",
+            "color": "#46FF2D",
+            "description": "Using MoE architecture",
+        },
+        "Code": {
+            "name": "Code",
+            "color": "#2D70FF",
+            "description": "Works well for writing code",
+        },
+        "Multilingual": {
+            "name": "Multilingual",
+            "color": "#FFC72D",
+            "description": "Is very knowledgeable about various languages",
+        },
+        "Chat": {
+            "name": "Chat",
+            "color": "#FF852D",
+            "description": "Is better suited for chatting",
+        },
+        "Agent": {
+            "name": "Agent",
+            "color": "#B22DFF",
+            "description": "Is better suited as an agent",
+        },
+        "CPU": {
+            "name": "CPU",
+            "color": "#2DFF8C",
+            "description": "Works well even on a CPU",
+        },
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -101,6 +152,7 @@ class LocalModelSpec:
     repo_id: str
     description: str
     variants: MappingProxyType[str, QuantVariant]
+    tags: tuple[str, ...] = ()
 
     @property
     def quantization(self) -> str:
@@ -136,7 +188,7 @@ class LocalModelSpec:
         return self.download_url_for(DEFAULT_QUANTIZATION)
 
 
-# Immutable strict allowlist — ONLY these 4 models can ever be downloaded.
+# Immutable strict allowlist — ONLY these 7 models (and exact quant variants) can ever be downloaded.
 ALLOWED_LOCAL_MODELS: MappingProxyType[str, LocalModelSpec] = MappingProxyType(
     {
         "gemma-3-4b": LocalModelSpec(
@@ -146,6 +198,7 @@ ALLOWED_LOCAL_MODELS: MappingProxyType[str, LocalModelSpec] = MappingProxyType(
             parameters="4B",
             repo_id="bartowski/google_gemma-3-4b-it-GGUF",
             description="Google Gemma 3 4B Instruct (GGUF)",
+            tags=("Chat", "Multilingual"),
             variants=MappingProxyType(
                 {
                     "Q4_K_S": QuantVariant("Q4_K_S", "google_gemma-3-4b-it-Q4_K_S.gguf", 2_377_793_952, "a63053607c4efab1"),
@@ -163,6 +216,7 @@ ALLOWED_LOCAL_MODELS: MappingProxyType[str, LocalModelSpec] = MappingProxyType(
             parameters="4B",
             repo_id="unsloth/Qwen3.5-4B-GGUF",
             description="Qwen3.5-4B Instruct (GGUF)",
+            tags=("Code", "Agent", "Multilingual"),
             variants=MappingProxyType(
                 {
                     "Q4_K_S": QuantVariant("Q4_K_S", "Qwen3.5-4B-Q4_K_S.gguf", 2_590_430_368, "27caeb0e4b999d92"),
@@ -180,6 +234,7 @@ ALLOWED_LOCAL_MODELS: MappingProxyType[str, LocalModelSpec] = MappingProxyType(
             parameters="8B",
             repo_id="unsloth/Qwen3-8B-GGUF",
             description="Alibaba Qwen3 8B Instruct (GGUF)",
+            tags=("Code", "Agent", "Multilingual"),
             variants=MappingProxyType(
                 {
                     "Q4_K_S": QuantVariant("Q4_K_S", "Qwen3-8B-Q4_K_S.gguf", 4_802_012_992, "a0f19938dcdc036a"),
@@ -197,6 +252,7 @@ ALLOWED_LOCAL_MODELS: MappingProxyType[str, LocalModelSpec] = MappingProxyType(
             parameters="3B",
             repo_id="bartowski/Llama-3.2-3B-Instruct-GGUF",
             description="Meta Llama 3.2 3B Instruct (GGUF)",
+            tags=("Chat", "CPU"),
             variants=MappingProxyType(
                 {
                     "Q4_K_S": QuantVariant("Q4_K_S", "Llama-3.2-3B-Instruct-Q4_K_S.gguf", 1_928_200_736, "bfb5db97e77e3927"),
@@ -204,6 +260,66 @@ ALLOWED_LOCAL_MODELS: MappingProxyType[str, LocalModelSpec] = MappingProxyType(
                     "Q5_K_M": QuantVariant("Q5_K_M", "Llama-3.2-3B-Instruct-Q5_K_M.gguf", 2_322_154_016, "0b94ccd04d908304"),
                     "Q6_K": QuantVariant("Q6_K", "Llama-3.2-3B-Instruct-Q6_K.gguf", 2_643_853_856, "1771887c15fc3d32"),
                     "Q8_0": QuantVariant("Q8_0", "Llama-3.2-3B-Instruct-Q8_0.gguf", 3_421_899_296, "b5607b5090a82800"),
+                }
+            ),
+        ),
+        "granite-3.1-3b-a800m": LocalModelSpec(
+            id="granite-3.1-3b-a800m",
+            display_name="Granite 3.1 3B-A800M Instruct",
+            family="IBM Granite 3.1",
+            parameters="3B / A0.8B CPU",
+            repo_id="bartowski/granite-3.1-3b-a800m-instruct-GGUF",
+            description="IBM Granite 3.1 3B-A800M MoE Instruct (0.8B active, Q4_K_M)",
+            tags=("MoE", "CPU"),
+            variants=MappingProxyType(
+                {
+                    "Q4_K_M": QuantVariant(
+                        "Q4_K_M",
+                        "granite-3.1-3b-a800m-instruct-Q4_K_M.gguf",
+                        2_016_888_384,
+                        "48e0edcd578fd446",
+                        "48e0edcd578fd4462f26127f04c651d0e650741110185297741089aea01a82b3",
+                    ),
+                }
+            ),
+        ),
+        "lfm2.5-8b-a1b": LocalModelSpec(
+            id="lfm2.5-8b-a1b",
+            display_name="LFM2.5-8B-A1B",
+            family="Liquid AI LFM2.5",
+            parameters="8B / A1.5B MoE",
+            repo_id="LiquidAI/LFM2.5-8B-A1B-GGUF",
+            description="Liquid AI LFM2.5 8.3B-A1B MoE (~1.5B active, Q4_K_M)",
+            tags=("MoE", "Agent", "CPU"),
+            variants=MappingProxyType(
+                {
+                    "Q4_K_M": QuantVariant(
+                        "Q4_K_M",
+                        "LFM2.5-8B-A1B-Q4_K_M.gguf",
+                        5_155_564_768,
+                        "4923ec14f06b968b",
+                        "4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0",
+                    ),
+                }
+            ),
+        ),
+        "gemma-4-e2b-it": LocalModelSpec(
+            id="gemma-4-e2b-it",
+            display_name="Gemma 4 E2B Instruct",
+            family="Google Gemma 4",
+            parameters="E2B Edge",
+            repo_id="unsloth/gemma-4-E2B-it-GGUF",
+            description="Google Gemma 4 E2B Instruct (effective 2B / ~5B total, Q4_K_M)",
+            tags=("Chat", "Agent", "Multilingual", "CPU"),
+            variants=MappingProxyType(
+                {
+                    "Q4_K_M": QuantVariant(
+                        "Q4_K_M",
+                        "gemma-4-E2B-it-Q4_K_M.gguf",
+                        3_106_738_272,
+                        "740185b21d22ceb8",
+                        "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
+                    ),
                 }
             ),
         ),
@@ -311,21 +427,10 @@ class LocalModelManager:
     def _download_key(self, model_id: str, quantization: str) -> str:
         return make_local_model_id(model_id, quantization)
 
-    def _find_active_download_state(
-        self, model_id: str, quantization: str | None = None
+    def _get_exact_download_state(
+        self, model_id: str, quantization: str
     ) -> DownloadState | None:
-        if quantization:
-            exact = self._downloads.get(self._download_key(model_id, quantization))
-            if exact is not None:
-                return exact
-        # Fall back to any active download for this base model ID
-        for st in self._downloads.values():
-            if st.model_id == model_id and st.status in ("downloading", "verifying"):
-                return st
-        for st in self._downloads.values():
-            if st.model_id == model_id:
-                return st
-        return None
+        return self._downloads.get(self._download_key(model_id, quantization))
 
     def get_model_path(self, model_id: str, quantization: str | None = None) -> Path:
         base_id, parsed_quant, _ = parse_local_model_id(model_id, quantization)
@@ -508,7 +613,11 @@ class LocalModelManager:
             scanned_by_base.setdefault(entry["base_model_id"], []).append(entry)
 
         for mid, spec in ALLOWED_LOCAL_MODELS.items():
-            variant = spec.get_variant(q_norm)
+            variant = (
+                spec.get_variant(q_norm)
+                if q_norm in spec.variants
+                else spec.get_variant(DEFAULT_QUANTIZATION)
+            )
             dl_entries = scanned_by_base.get(mid, [])
             dl_by_quant = {e["quantization"].upper(): e for e in dl_entries}
             dl_quants = [e["quantization"] for e in dl_entries]
@@ -516,34 +625,46 @@ class LocalModelManager:
             selected_downloaded = selected_entry is not None
             any_downloaded = bool(dl_entries)
             file_size = int(selected_entry["file_size"]) if selected_entry else 0
-            state = self._find_active_download_state(mid, variant.quantization)
-            download_info = (
-                state.to_dict()
-                if state
-                else {
+            def _dl_info_for(
+                quant_name: str, expected_sz: int, downloaded_flag: bool, actual_sz: int
+            ) -> dict[str, Any]:
+                st = self._get_exact_download_state(mid, quant_name)
+                if st is not None:
+                    return st.to_dict()
+                return {
                     "model_id": mid,
-                    "composite_id": make_local_model_id(mid, variant.quantization),
-                    "quantization": variant.quantization,
-                    "status": "completed" if selected_downloaded else "idle",
-                    "downloaded_bytes": file_size,
-                    "total_bytes": variant.expected_bytes,
-                    "percent": 100.0 if selected_downloaded else 0.0,
+                    "composite_id": make_local_model_id(mid, quant_name),
+                    "quantization": quant_name,
+                    "status": "completed" if downloaded_flag else "idle",
+                    "downloaded_bytes": actual_sz if downloaded_flag else 0,
+                    "total_bytes": expected_sz,
+                    "percent": 100.0 if downloaded_flag else 0.0,
                     "speed_bps": 0.0,
                     "error": None,
                 }
+
+            download_info = _dl_info_for(
+                variant.quantization, variant.expected_bytes, selected_downloaded, file_size
             )
 
             avail_quants: list[dict[str, Any]] = []
             seen_q: set[str] = set()
             for v in spec.variants.values():
-                seen_q.add(v.quantization.upper())
+                v_q_up = v.quantization.upper()
+                seen_q.add(v_q_up)
+                v_entry = dl_by_quant.get(v_q_up)
+                v_downloaded = v_entry is not None
+                v_size = int(v_entry["file_size"]) if v_entry else 0
                 avail_quants.append(
                     {
                         "id": make_local_model_id(mid, v.quantization),
                         "quantization": v.quantization,
                         "filename": v.filename,
                         "expected_bytes": v.expected_bytes,
-                        "downloaded": v.quantization.upper() in dl_by_quant,
+                        "downloaded": v_downloaded,
+                        "download": _dl_info_for(
+                            v.quantization, v.expected_bytes, v_downloaded, v_size
+                        ),
                     }
                 )
             for e in dl_entries:
@@ -558,6 +679,9 @@ class LocalModelManager:
                             "expected_bytes": e["file_size"],
                             "downloaded": True,
                             "extra_local": True,
+                            "download": _dl_info_for(
+                                e["quantization"], e["file_size"], True, e["file_size"]
+                            ),
                         }
                     )
 
@@ -572,6 +696,7 @@ class LocalModelManager:
                     "filename": variant.filename,
                     "expected_bytes": variant.expected_bytes,
                     "description": spec.description,
+                    "tags": [dict(MODEL_TAG_DEFS[t]) for t in spec.tags if t in MODEL_TAG_DEFS],
                     "downloaded": selected_downloaded,
                     "any_downloaded": any_downloaded,
                     "downloaded_quantizations": dl_quants,
@@ -676,8 +801,8 @@ class LocalModelManager:
             return targets
 
         # No quantization specified: validate allowlist and delete all variants of this base model
-        validate_allowed_model_id(base_id)
-        for q in SUPPORTED_QUANTIZATIONS:
+        spec, _ = validate_allowed_model_id(base_id)
+        for q in spec.variants:
             _add(self.get_model_path(base_id, q))
         for entry in self.scan_downloaded_gguf_files():
             if entry["base_model_id"] == base_id:
@@ -703,12 +828,18 @@ class LocalModelManager:
 
         deleted_files: list[str] = []
         for path in targets:
-            part_path = path.with_suffix(path.suffix + ".part")
+            part_path = part_path_for(path)
+            meta_path = meta_path_for(path)
+            checksum_path = checksum_path_for(path)
             if path.exists():
                 path.unlink()
                 deleted_files.append(path.name)
             if part_path.exists():
                 part_path.unlink()
+            if meta_path.exists():
+                meta_path.unlink()
+            if checksum_path.exists():
+                checksum_path.unlink()
 
         if base_id in ALLOWED_LOCAL_MODELS and (not req_quant or req_quant.upper() in ALLOWED_LOCAL_MODELS[base_id].variants):
             status = self.get_download_status(base_id, req_quant)
@@ -734,72 +865,47 @@ class LocalModelManager:
             return
 
         final_path = self.get_model_path(spec.id, verified_variant.quantization)
-        part_path = final_path.with_suffix(final_path.suffix + ".part")
+        display_label = f"{verified_spec.display_name} ({verified_variant.quantization})"
 
-        existing_bytes = part_path.stat().st_size if part_path.exists() else 0
-        headers = {"User-Agent": "Kenny-AI-Agent/1.0"}
-        if existing_bytes > 0:
-            headers["Range"] = f"bytes={existing_bytes}-"
+        def _on_progress(downloaded: int, total: int, speed_bps: float) -> None:
+            state.downloaded_bytes = downloaded
+            if total > 0:
+                state.total_bytes = total
+            state.speed_bps = speed_bps
+
+        def _on_stage(stage: str) -> None:
+            state.status = stage
+
+        def _on_restart(reason: str) -> None:
+            logger.warning("[LocalModels] Restarting %s cleanly: %s", display_label, reason)
+            state.downloaded_bytes = 0
+            state.speed_bps = 0.0
 
         try:
-            async with httpx.AsyncClient(
-                follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)
-            ) as client:
-                async with client.stream("GET", download_url, headers=headers) as resp:
-                    if resp.status_code == 416:
-                        existing_bytes = part_path.stat().st_size
-                        state.downloaded_bytes = existing_bytes
-                    else:
-                        resp.raise_for_status()
-                        if resp.status_code == 200 and existing_bytes > 0:
-                            existing_bytes = 0
-                        content_len = resp.headers.get("content-length")
-                        if content_len and content_len.isdigit():
-                            state.total_bytes = existing_bytes + int(content_len)
-
-                        state.downloaded_bytes = existing_bytes
-                        mode = "ab" if existing_bytes > 0 and resp.status_code == 206 else "wb"
-                        started_at = time.monotonic()
-                        bytes_this_run = 0
-
-                        with part_path.open(mode) as fh:
-                            async for chunk in resp.aiter_bytes(chunk_size=1024 * 512):
-                                if state.cancel_event.is_set():
-                                    state.status = "cancelled"
-                                    return
-                                fh.write(chunk)
-                                chunk_len = len(chunk)
-                                state.downloaded_bytes += chunk_len
-                                bytes_this_run += chunk_len
-                                elapsed = max(time.monotonic() - started_at, 0.001)
-                                state.speed_bps = bytes_this_run / elapsed
-
-            state.status = "verifying"
-            sha_hex = await asyncio.to_thread(self._compute_sha256, part_path)
-            if verified_variant.sha256_prefix and not sha_hex.startswith(verified_variant.sha256_prefix):
-                part_path.unlink(missing_ok=True)
-                state.status = "error"
-                state.error = (
-                    f"Checksum mismatch for {verified_spec.display_name} ({verified_variant.quantization}): "
-                    f"expected prefix {verified_variant.sha256_prefix}, got {sha_hex[:16]}"
-                )
-                return
-
-            part_path.replace(final_path)
-            state.downloaded_bytes = final_path.stat().st_size
-            state.total_bytes = state.downloaded_bytes
+            result = await download_file_resumable(
+                download_url,
+                final_path,
+                expected_sha256=verified_variant.sha256 or None,
+                expected_sha256_prefix=verified_variant.sha256_prefix or None,
+                expected_bytes=verified_variant.expected_bytes or None,
+                display_name=display_label,
+                cancel_event=state.cancel_event,
+                on_progress=_on_progress,
+                on_stage=_on_stage,
+                on_restart=_on_restart,
+            )
+            state.downloaded_bytes = result.bytes_downloaded
+            state.total_bytes = result.total_bytes
             state.status = "completed"
-        except Exception as exc:
+        except DownloadCancelledError:
+            state.status = "cancelled"
+        except (ChecksumMismatchError, DownloadIntegrityError) as exc:
             state.status = "error"
             state.error = str(exc)
+        except Exception as exc:
+            state.status = "error"
+            state.error = f"Download failed for {display_label}: {exc}"
 
     @staticmethod
     def _compute_sha256(path: Path) -> str:
-        hasher = hashlib.sha256()
-        with path.open("rb") as fh:
-            while True:
-                buf = fh.read(4 * 1024 * 1024)
-                if not buf:
-                    break
-                hasher.update(buf)
-        return hasher.hexdigest()
+        return compute_sha256(path)

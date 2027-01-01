@@ -43,6 +43,7 @@ from .office_tools import (
     resolve_sandboxed_office_path,
 )
 from .providers.base import BaseProvider
+from .run_tracker import RunSession, start_run
 from .terminal import ShellType, WindowsTerminal
 from .terminal_policy import (
     TerminalApprovalManager,
@@ -76,8 +77,8 @@ Available tools:
    Read UTF-8 text from a file in the workspace.
    args: {"path": "relative/path/file.txt", "max_chars": 12000}
 4. write_workspace_file
-   Write UTF-8 text to a specific FILE inside the workspace. You MUST provide a file path including the filename (e.g. "calculator.py" or "src/app.py"), NEVER a directory path or ".".
-   args: {"path": "calculator.py", "content": "..."}
+   Write UTF-8 text to a specific FILE inside the workspace. You MUST provide a file path including the filename (e.g. "<filename>" or "src/<filename>"), NEVER a directory path or ".".
+   args: {"path": "<filename>", "content": "..."}
 5. render_html
    Render 100% self-contained HTML/CSS (with inline SVG, CSS gradients, Flexbox/Grid, system fonts — NEVER external image URLs or CDN fonts) offline into a PNG, JPG/JPEG, or PDF file inside the workspace.
    args: {"path": "post.png", "format": "png" | "jpg" | "jpeg" | "pdf", "html": "<!DOCTYPE html>...", "width": 1080, "height": 1080, "full_page": false}
@@ -136,7 +137,7 @@ IMPORTANT: You DO have direct access to execute terminal commands using `<run_te
 1. TO RUN A TERMINAL COMMAND (PowerShell/cmd on Windows, bash on Linux):
 <run_terminal command="python --version" />
 - Optional attributes: `timeout="30"`, `shell="powershell"` (or `cmd` / `bash`).
-- RULE: When the user asks to run a terminal command (such as `whoami`, `hostname`, `dir`, `echo`, `ping`, `git`, `python`), emit `<run_terminal command="..." />` IMMEDIATELY as your FIRST step. Do NOT call `<list_workspace_files>` or `<read_workspace_file>` first!
+- RULE: When the user asks to run a terminal command (such as `<command>`), emit `<run_terminal command="<command>" />` IMMEDIATELY as your FIRST step. Do NOT call `<list_workspace_files>` or `<read_workspace_file>` first!
 - If the terminal returns a Blacklist/Whitelist block or user denial, report that exact reason clearly and stop.
 
 1b. TO RUN A REMOTE LINUX COMMAND VIA SSH (ALWAYS prefer this over `python ssh_bridge.py run "..."` in PowerShell/CMD):
@@ -158,7 +159,7 @@ new replacement lines
 - To list files in a folder: `<list_workspace_files path="." />`
 
 3. TO CREATE A NEW TEXT/CODE FILE (`.py`, `.js`, `.html`, `.txt`, `.md`, `.json`, etc.):
-<write_workspace_file path="script.py">
+<write_workspace_file path="<filename>">
 # raw file content here — no JSON escaping needed
 </write_workspace_file>
 - NEVER use `<write_workspace_file>` for `.docx`, `.xlsx`, `.pptx`, or `.vsdx` files — those are binary Office formats and MUST use `<create_office>` (Section 4).
@@ -192,6 +193,28 @@ Strict rules:
 - NEVER paste updated file code into markdown blocks when asked to create/edit a file — use `<edit_workspace_file>` or `<write_workspace_file>`.
 - NEVER use emojis inside source code, file paths, or window/UI titles.
 - Reply in the SAME language the user used.
+""".strip()
+
+AGENT_LITE_LOCAL_INSTRUCTIONS = """
+You are Kenny, a coding agent in the active project workspace.
+
+To act, emit raw XML blocks (NO JSON escaping needed):
+1. Create or overwrite a file:
+<write_file path="<filename>">
+raw file content
+</write_file>
+2. Read an existing file:
+<read_file path="<filename>" />
+3. Run a terminal command:
+<run_cmd><command></run_cmd>
+
+Rules:
+- Emit real <write_file path="..."> blocks to save files. Never dump code only in chat.
+- You may emit multiple <write_file> blocks in one reply.
+- Do NOT call <run_cmd> for pure HTML/CSS/JS websites or for files that do not exist yet.
+- Do NOT emit fake <kenny_tool_result> tags; wait for Kenny to return real results.
+- Replace <filename> and <command> with the user's real file names and commands.
+- Reply briefly in the user's language.
 """.strip()
 
 CHAT_RENDER_HTML_INSTRUCTIONS = """
@@ -249,12 +272,16 @@ Use `browser_snapshot` if a ref becomes stale after navigation. Always prefer th
 
 KNOWN_TOOL_NAMES: tuple[str, ...] = (
     "run_terminal",
+    "run_cmd",
     "run_windows_terminal",
     "ssh_run",
     "list_workspace_files",
     "read_workspace_file",
+    "read_file",
     "edit_workspace_file",
     "write_workspace_file",
+    "write_file",
+    "delete_workspace_file",
     "render_html",
     "read_office",
     "create_office",
@@ -338,24 +365,53 @@ def format_kenny_rules_prefix(workspace_dir: Path) -> str:
 
 
 def canonicalize_tool_name(name: str) -> str:
-    """Map user/model-friendly XML aliases like 'run_terminal' to canonical tool names."""
+    """Map user/model-friendly XML aliases to canonical tool names."""
     low = str(name or "").strip().lower()
-    if low == "run_terminal":
+    if low in ("run_terminal", "run_cmd"):
         return "run_windows_terminal"
+    if low == "write_file":
+        return "write_workspace_file"
+    if low == "read_file":
+        return "read_workspace_file"
     for known in KNOWN_TOOL_NAMES:
         if known.lower() == low:
             return known
     return str(name or "").strip()
 
 
-def select_agent_tool_instructions(provider: BaseProvider) -> tuple[str, list[dict[str, Any]]]:
-    """Select concise Cloud prompt vs detailed step-by-step Local prompt for Agent Mode."""
+def format_workspace_file_listing(workspace_dir: Path, *, max_entries: int = 50) -> str:
+    """Return a concise live listing of top-level workspace files, excluding .kenny/ and caches."""
+    skip_names = {".kenny", ".git", "__pycache__", "node_modules", ".pytest_cache", ".venv", "venv"}
+    try:
+        entries = [
+            f"{p.name}/" if p.is_dir() else p.name
+            for p in sorted(
+                workspace_dir.iterdir(),
+                key=lambda x: (not x.is_dir(), x.name.lower()),
+            )
+            if p.name not in skip_names and not p.name.startswith(".kenny")
+        ][:max_entries]
+    except OSError as exc:
+        logger.debug("[Agent] Could not snapshot workspace files: %s", exc)
+        return "Workspace files: (unavailable)"
+    if not entries:
+        return "Workspace files: (empty)"
+    return f"Workspace files: {', '.join(entries)}"
+
+
+def select_agent_tool_instructions(
+    provider: BaseProvider,
+    model: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    """Select Lite Local prompt (for small/local models) vs Cloud prompt for Agent Mode."""
     prov_name = str(getattr(provider, "name", "") or "").strip().lower()
     use_native_tools = bool(getattr(provider, "supports_native_tools", False))
     prefer_xml_file_write = bool(getattr(provider, "prefer_xml_file_write", False))
 
     if prov_name == "local":
         active_tools = LOCAL_OPENAI_TOOL_DEFINITIONS if use_native_tools else []
+        if model:
+            return AGENT_LITE_LOCAL_INSTRUCTIONS, active_tools
         return AGENT_LOCAL_XML_FILE_WRITE_INSTRUCTIONS, active_tools
 
     # Cloud providers (Gemini, OpenRouter, Groq, Mistral, etc.): lean & direct prompt
@@ -442,13 +498,13 @@ OPENAI_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_workspace_file",
-            "description": "Create or overwrite a UTF-8 text FILE inside the active project workspace. 'path' MUST include a filename (e.g. 'calculator.py' or 'src/app.py') and must NOT be a directory.",
+            "description": "Create or overwrite a UTF-8 text FILE inside the active project workspace. 'path' MUST include a filename (e.g. '<filename>' or 'src/<filename>') and must NOT be a directory.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Relative or workspace-scoped FILE path including filename (e.g. 'calculator.py', NOT '.' or a folder path)",
+                        "description": "Relative or workspace-scoped FILE path including filename (e.g. '<filename>', NOT '.' or a folder path)",
                     },
                     "content": {"type": "string", "description": "Full text content to write"},
                 },
@@ -466,7 +522,7 @@ OPENAI_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Relative or workspace-scoped FILE path including filename (e.g. 'calculator.py')",
+                        "description": "Relative or workspace-scoped FILE path including filename (e.g. '<filename>')",
                     },
                     "search": {"type": "string", "description": "Exact existing snippet to locate"},
                     "replace": {"type": "string", "description": "Replacement snippet"},
@@ -481,6 +537,23 @@ OPENAI_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                             "required": ["search", "replace"],
                         },
                         "description": "Optional list of {search, replace} patches",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_workspace_file",
+            "description": "Delete an existing FILE inside the active project workspace (never a directory). Pre-delete backup snapshots are saved automatically under .kenny/runs/ in Agent Mode so deletions can be reverted.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative or workspace-scoped FILE path including filename (e.g. 'old_draft.txt')",
                     },
                 },
                 "required": ["path"],
@@ -941,7 +1014,7 @@ _SEARCH_REPLACE_PAIR_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _WRITE_FILE_XML_ATTR_RE = re.compile(
-    r"""<write_workspace_file\s+[^>]*(?:path|file_path|filepath|filePath|filename|file_name|fileName)\s*=\s*(["'])(.*?)\1[^>]*>(.*?)</write_workspace_file>""",
+    r"""<(write_workspace_file|write_file)\s+[^>]*(?:path|file_path|filepath|filePath|filename|file_name|fileName)\s*=\s*(["'])(.*?)\2[^>]*>(.*?)</\1>""",
     re.DOTALL | re.IGNORECASE,
 )
 _RENDER_HTML_XML_ATTR_RE = re.compile(
@@ -960,7 +1033,9 @@ _DIRECT_TOOL_RE = re.compile(
 )
 _VOID_TOOL_NAMES: tuple[str, ...] = (
     "run_terminal",
+    "run_cmd",
     "read_workspace_file",
+    "read_file",
     "list_workspace_files",
     "read_office",
     "run_windows_terminal",
@@ -978,7 +1053,7 @@ _SSH_RUN_XML_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _RUN_TERMINAL_XML_RE = re.compile(
-    r"""<run_terminal(?:\s+([^>]*?))?\s*(?:/>|>(.*?)</run_terminal>)""",
+    r"""<(run_terminal|run_cmd)(?:\s+([^>]*?))?\s*(?:/>|>(.*?)</\1>)""",
     re.DOTALL | re.IGNORECASE,
 )
 _VOID_DIRECT_TOOL_RE = re.compile(
@@ -1036,6 +1111,7 @@ def normalize_tool_args(tool_name: str, raw_args: dict[str, Any]) -> dict[str, A
     if tool_name in (
         "write_workspace_file",
         "edit_workspace_file",
+        "delete_workspace_file",
         "read_workspace_file",
         "list_workspace_files",
         "render_html",
@@ -1536,6 +1612,7 @@ class KennyToolkit:
         terminal_approval_manager: TerminalApprovalManager | None = None,
         terminal_policy_getter: Any = None,
         browser_tool: BrowserTool | None = None,
+        run_session: RunSession | None = None,
     ) -> None:
         self.workspace_dir = workspace_dir.resolve()
         self.terminal = terminal
@@ -1545,6 +1622,7 @@ class KennyToolkit:
         self.terminal_approval_manager = terminal_approval_manager or TerminalApprovalManager()
         self._terminal_policy_getter = terminal_policy_getter
         self.browser_tool = browser_tool or BrowserTool()
+        self.run_session: RunSession | None = run_session
 
     def get_terminal_policy(self) -> dict[str, Any]:
         if callable(self._terminal_policy_getter):
@@ -1601,9 +1679,11 @@ class KennyToolkit:
         args: dict[str, Any],
         *,
         terminal_pre_approved: bool = False,
+        run_session: RunSession | None = None,
     ) -> dict[str, Any]:
         tool_name = canonicalize_tool_name(tool_name)
         args = normalize_tool_args(tool_name, args)
+        active_run = run_session if run_session is not None else self.run_session
         if args.get("_parse_error"):
             return {
                 "ok": False,
@@ -1874,13 +1954,73 @@ class KennyToolkit:
                         ),
                     }
                 content = str(args.get("content", ""))
+                pending_change = active_run.prepare_change(target, tool_name) if active_run is not None else None
                 target.parent.mkdir(parents=True, exist_ok=True)
                 content_bytes = content.encode("utf-8")
-                target.write_bytes(content_bytes)
+                try:
+                    target.write_bytes(content_bytes)
+                except Exception:
+                    if active_run is not None:
+                        active_run.abort_change(pending_change)
+                    raise
+                if active_run is not None:
+                    active_run.commit_change(
+                        pending_change,
+                        action="modify" if (pending_change and pending_change.existed_before) else "create",
+                    )
                 return {
                     "ok": True,
                     "tool": tool_name,
                     "result": {"path": str(target), "bytes_written": len(content_bytes)},
+                }
+
+            if tool_name == "delete_workspace_file":
+                raw_path = str(args.get("path", "")).strip()
+                if not raw_path or raw_path in (".", "./", ".\\", "/", "\\") or raw_path.endswith(("/", "\\")):
+                    return {
+                        "ok": False,
+                        "tool": tool_name,
+                        "error": (
+                            f"Invalid file path {raw_path!r}: 'path' must be an existing file path "
+                            f"including a filename (for example, 'old_notes.txt')."
+                        ),
+                    }
+                target = self._resolve_workspace_path(raw_path)
+                if target.exists() and target.is_dir():
+                    return {
+                        "ok": False,
+                        "tool": tool_name,
+                        "error": f"Cannot delete '{target}' because it is a directory, not a file.",
+                    }
+                if not target.is_file():
+                    return {
+                        "ok": False,
+                        "tool": tool_name,
+                        "error": f"File not found: '{target}'.",
+                    }
+                runs_dir = (self.workspace_dir / ".kenny" / "runs").resolve()
+                try:
+                    target.relative_to(runs_dir)
+                    return {
+                        "ok": False,
+                        "tool": tool_name,
+                        "error": "Cannot delete internal .kenny/runs snapshot/manifest files.",
+                    }
+                except ValueError:
+                    pass
+                pending_change = active_run.prepare_change(target, tool_name) if active_run is not None else None
+                try:
+                    target.unlink()
+                except Exception:
+                    if active_run is not None:
+                        active_run.abort_change(pending_change)
+                    raise
+                if active_run is not None:
+                    active_run.commit_change(pending_change, action="delete")
+                return {
+                    "ok": True,
+                    "tool": tool_name,
+                    "result": {"path": str(target), "deleted": True},
                 }
 
             if tool_name == "edit_workspace_file":
@@ -1951,7 +2091,15 @@ class KennyToolkit:
                     }
 
                 updated_bytes = updated_text.encode("utf-8")
-                target.write_bytes(updated_bytes)
+                pending_change = active_run.prepare_change(target, tool_name) if active_run is not None else None
+                try:
+                    target.write_bytes(updated_bytes)
+                except Exception:
+                    if active_run is not None:
+                        active_run.abort_change(pending_change)
+                    raise
+                if active_run is not None:
+                    active_run.commit_change(pending_change, action="modify")
                 return {
                     "ok": True,
                     "tool": tool_name,
@@ -2000,6 +2148,7 @@ class KennyToolkit:
                         "error": f"Cannot render to '{target}' because it is an existing directory, not a file.",
                     }
                 html_source = str(args.get("html") or "")
+                pending_change = active_run.prepare_change(target, tool_name) if active_run is not None else None
                 try:
                     resolved_fmt = normalize_render_format(raw_fmt or None, target)
                     render_res = await render_html_to_file(
@@ -2011,7 +2160,18 @@ class KennyToolkit:
                         full_page=args.get("full_page", False),
                     )
                 except HtmlRenderError as exc:
+                    if active_run is not None:
+                        active_run.abort_change(pending_change)
                     return {"ok": False, "tool": tool_name, "error": str(exc)}
+                except Exception:
+                    if active_run is not None:
+                        active_run.abort_change(pending_change)
+                    raise
+                if active_run is not None:
+                    active_run.commit_change(
+                        pending_change,
+                        action="modify" if (pending_change and pending_change.existed_before) else "create",
+                    )
 
                 encoded_rel = quote(rel_posix, safe="/")
                 scope_q = "&scope=outputs" if use_outputs_scope else ""
@@ -2068,12 +2228,23 @@ class KennyToolkit:
                         default_out = self.workspace_dir / "outputs"
                         if default_out.is_dir():
                             img_roots.append(default_out)
-                    office_res = await create_office_document(
-                        fmt=resolved_fmt,
-                        output_path=target,
-                        spec=args.get("spec") if "spec" in args else {},
-                        image_roots=img_roots,
-                    )
+                    pending_change = active_run.prepare_change(target, tool_name) if active_run is not None else None
+                    try:
+                        office_res = await create_office_document(
+                            fmt=resolved_fmt,
+                            output_path=target,
+                            spec=args.get("spec") if "spec" in args else {},
+                            image_roots=img_roots,
+                        )
+                    except Exception:
+                        if active_run is not None:
+                            active_run.abort_change(pending_change)
+                        raise
+                    if active_run is not None:
+                        active_run.commit_change(
+                            pending_change,
+                            action="modify" if (pending_change and pending_change.existed_before) else "create",
+                        )
                 except (OfficeSandboxError, OfficeToolError) as exc:
                     return {"ok": False, "tool": tool_name, "error": str(exc)}
 
@@ -2103,12 +2274,26 @@ class KennyToolkit:
                 local_dest = self._resolve_workspace_path(local_rel)
                 if local_dest.exists() and local_dest.is_dir():
                     return {"ok": False, "tool": tool_name, "error": f"Destination '{local_dest}' is a directory; pass a file path."}
+                pending_change = active_run.prepare_change(local_dest, tool_name) if active_run is not None else None
                 try:
                     res = await self.mega_client.get_file(remote, local_dest)
                 except (MegaSandboxError, MegaError) as exc:
+                    if active_run is not None:
+                        active_run.abort_change(pending_change)
                     return {"ok": False, "tool": tool_name, "error": str(exc)}
+                except Exception:
+                    if active_run is not None:
+                        active_run.abort_change(pending_change)
+                    raise
                 if not res.get("ok"):
+                    if active_run is not None:
+                        active_run.abort_change(pending_change)
                     return {"ok": False, "tool": tool_name, "error": res.get("error", "MEGA download failed")}
+                if active_run is not None:
+                    active_run.commit_change(
+                        pending_change,
+                        action="modify" if (pending_change and pending_change.existed_before) else "create",
+                    )
                 return {"ok": True, "tool": tool_name, "result": res}
 
             if tool_name == "mega_put":
@@ -2248,17 +2433,18 @@ def parse_all_tool_calls(
         return calls
 
     # 0b. All raw XML file-write blocks (no JSON escaping required):
-    #     <write_workspace_file path="calculator.py">...</write_workspace_file>
+    #     <write_workspace_file path="...">...</write_workspace_file> or <write_file path="...">...</write_file>
     write_matches = list(_WRITE_FILE_XML_ATTR_RE.finditer(text))
     if write_matches:
         w_calls: list[tuple[str, dict[str, Any]]] = []
         for wm in write_matches:
-            file_path = wm.group(2).strip()
-            raw_content = _extract_xml_body_verbatim(wm.group(3))
+            tag_name = wm.group(1)
+            file_path = wm.group(3).strip()
+            raw_content = _extract_xml_body_verbatim(wm.group(4))
             args = {"path": file_path, "content": raw_content}
             record_debug(
                 "agent",
-                f"Parsed raw XML <write_workspace_file path={file_path!r}> ({len(raw_content)} chars)",
+                f"Parsed raw XML <{tag_name} path={file_path!r}> ({len(raw_content)} chars)",
                 level="DEBUG",
                 details={"tool": "write_workspace_file", "path": file_path, "content_len": len(raw_content)},
             )
@@ -2355,15 +2541,15 @@ def parse_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
         return "edit_workspace_file", {"path": file_path, "patches": patches}
 
     # 0b. Raw XML file-write block (no JSON escaping required):
-    #     <write_workspace_file path="calculator.py">...</write_workspace_file>
     xml_write = _WRITE_FILE_XML_ATTR_RE.search(text)
     if xml_write:
-        file_path = xml_write.group(2).strip()
-        raw_content = _extract_xml_body_verbatim(xml_write.group(3))
+        tag_name = xml_write.group(1)
+        file_path = xml_write.group(3).strip()
+        raw_content = _extract_xml_body_verbatim(xml_write.group(4))
         args = {"path": file_path, "content": raw_content}
         record_debug(
             "agent",
-            f"Parsed raw XML <write_workspace_file path={file_path!r}> ({len(raw_content)} chars)",
+            f"Parsed raw XML <{tag_name} path={file_path!r}> ({len(raw_content)} chars)",
             level="DEBUG",
             details={"tool": "write_workspace_file", "path": file_path, "content_len": len(raw_content)},
         )
@@ -2434,11 +2620,12 @@ def parse_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
         )
         return "ssh_run", norm
 
-    # 0e. Simple first-class <run_terminal command="..." /> (also supports timeout/shell attrs or body)
+    # 0e. Simple first-class <run_terminal command="..." /> or <run_cmd>...</run_cmd>
     run_term_match = _RUN_TERMINAL_XML_RE.search(text)
     if run_term_match:
-        attr_str = (run_term_match.group(1) or "").strip()
-        body = (run_term_match.group(2) or "").strip()
+        tag_name = run_term_match.group(1)
+        attr_str = (run_term_match.group(2) or "").strip()
+        body = (run_term_match.group(3) or "").strip()
         attr_args = {}
         if attr_str:
             for am in _XML_ATTR_PAIR_RE.finditer(attr_str):
@@ -2452,7 +2639,7 @@ def parse_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
         norm = normalize_tool_args("run_windows_terminal", attr_args)
         record_debug(
             "agent",
-            f"Parsed <run_terminal> command={str(norm.get('command') or '')[:120]!r}",
+            f"Parsed <{tag_name}> command={str(norm.get('command') or '')[:120]!r}",
             level="DEBUG",
             details={"tool": "run_windows_terminal", "args": norm},
         )
@@ -2617,6 +2804,15 @@ def trim_chat_history(
         )
     ):
         start_idx -= 1
+    # Start with index of latest real user message so active agent run turns are never dropped
+    last_real_user_idx = 0
+    for idx in range(len(convo_msgs) - 1, -1, -1):
+        m = convo_msgs[idx]
+        if m.role == "user" and not m.content.lstrip().startswith("<kenny_tool_result"):
+            last_real_user_idx = idx
+            break
+    if start_idx > last_real_user_idx:
+        start_idx = last_real_user_idx
     dropped = start_idx
     kept = convo_msgs[start_idx:]
     # Always preserve the latest user message even if edge-case trailing messages exist
@@ -2624,6 +2820,100 @@ def trim_chat_history(
     if latest_user is not None and latest_user not in kept:
         kept = [latest_user, *kept[1:]]
     return [*system_msgs, *kept], dropped
+
+
+_MD_FENCE_WITH_HEADER_RE = re.compile(
+    r"(?:^|\r?\n)(?P<lead>[^\r\n`]*)\r?\n?```(?P<info>[^\r\n]*)\r?\n(?P<body>.*?)```",
+    re.DOTALL,
+)
+_MD_SAFE_REL_FILENAME_RE = re.compile(
+    r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.[A-Za-z0-9]{1,12}$"
+)
+_MD_INFO_COLON_FILE_RE = re.compile(
+    r"^[A-Za-z0-9_+-]+:([A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})$"
+)
+_MD_INFO_ATTR_FILE_RE = re.compile(
+    r"""(?:title|file|filename|path)\s*=\s*["']?([A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})["']?""",
+    re.IGNORECASE,
+)
+_MD_LABEL_FILE_RE = re.compile(
+    r"""^(?:\s*#{1,6}\s+|\s*(?:file|файл)\s*[:\-]\s*|\s*)(?:\*\*|__|`)?([A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})(?:\*\*|__|`)?\s*:?\s*$""",
+    re.IGNORECASE,
+)
+
+
+def _clean_extracted_rel_path(candidate: str) -> str | None:
+    raw = str(candidate or "").strip().replace("\\", "/").lstrip("./")
+    if not raw or raw.startswith("/") or ".." in raw.split("/"):
+        return None
+    if not _MD_SAFE_REL_FILENAME_RE.match(raw):
+        return None
+    if Path(raw).suffix.lower() in BINARY_OFFICE_EXTENSIONS:
+        return None
+    return raw
+
+
+def extract_markdown_labeled_files(text: str) -> list[tuple[str, str]]:
+    """Extract explicit file-labeled fenced code blocks (e.g. `index.html:` + ```html ...```).
+
+    Returns list of `(relative_path, raw_content)` pairs preserving order (latest wins on duplicates).
+    """
+    src = text or ""
+    if "```" not in src:
+        return []
+    lines = src.splitlines()
+    found: dict[str, str] = {}
+    order: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped.startswith("```"):
+            i += 1
+            continue
+        info = stripped[3:].strip()
+        # Scan body until matching closing fence
+        j = i + 1
+        body_lines: list[str] = []
+        while j < len(lines) and not lines[j].strip().startswith("```"):
+            body_lines.append(lines[j])
+            j += 1
+        if j >= len(lines):
+            break
+        body = "\n".join(body_lines)
+        target_path: str | None = None
+
+        # 1. Check fence info string (e.g. ```html:index.html or ```js title="app.js")
+        m_colon = _MD_INFO_COLON_FILE_RE.match(info)
+        if m_colon:
+            target_path = _clean_extracted_rel_path(m_colon.group(1))
+        if target_path is None:
+            m_attr = _MD_INFO_ATTR_FILE_RE.search(info)
+            if m_attr:
+                target_path = _clean_extracted_rel_path(m_attr.group(1))
+
+        # 2. Check the closest non-empty preceding line (within 2 lines above the fence)
+        if target_path is None:
+            for back in range(i - 1, max(-1, i - 3), -1):
+                prev = lines[back].strip()
+                if not prev:
+                    continue
+                m_lbl = _MD_LABEL_FILE_RE.match(prev)
+                if m_lbl:
+                    target_path = _clean_extracted_rel_path(m_lbl.group(1))
+                break
+
+        if target_path is not None and body.strip():
+            key = target_path.lower()
+            if key not in found:
+                order.append(key)
+            found[key] = body
+            # Preserve exact casing of latest match
+            found[f"__name__:{key}"] = target_path
+
+        i = j + 1
+
+    return [(found[f"__name__:{k}"], found[k]) for k in order]
 
 
 def extract_fenced_code_block(text: str) -> str | None:
@@ -2647,7 +2937,7 @@ CONTINUATION_TAIL_LINES = 25
 def has_unclosed_write_tag(text: str) -> str | None:
     """Return the unclosed XML file/render/office tool name if truncated, else None."""
     low = (text or "").lower()
-    for tag in ("write_workspace_file", "edit_workspace_file", "render_html", "create_office"):
+    for tag in ("write_workspace_file", "write_file", "edit_workspace_file", "render_html", "create_office"):
         open_idx = low.find(f"<{tag}")
         if open_idx != -1 and low.find(f"</{tag}>", open_idx) == -1:
             return tag
@@ -2861,6 +3151,7 @@ async def run_agent_stream(
     max_auto_continuations: int = MAX_AUTO_CONTINUATIONS,
     max_steps: int = DEFAULT_AGENT_MAX_STEPS,
     thinking_enabled: bool | None = None,
+    run_session: RunSession | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run either direct streaming chat or multi-step Kenny Agent Mode with chunked auto-continuation."""
     effective_auto_continue = (
@@ -3164,7 +3455,7 @@ async def run_agent_stream(
 
     use_native_tools = bool(getattr(provider, "supports_native_tools", False))
     prefer_xml_file_write = bool(getattr(provider, "prefer_xml_file_write", False))
-    tool_guide, active_openai_tools = select_agent_tool_instructions(provider)
+    tool_guide, active_openai_tools = select_agent_tool_instructions(provider, model=model)
     browser_enabled = bool(load_settings().browser_tool_enabled)
     if browser_enabled:
         browser_guide = (
@@ -3179,19 +3470,11 @@ async def run_agent_stream(
             for td in active_openai_tools
             if td.get("function", {}).get("name") not in BROWSER_TOOL_NAMES
         ]
-    # Provide a concise top-level snapshot of files in the active workspace so the agent knows what exists
-    ws_listing = ""
-    try:
-        ws_entries = [
-            f"{p.name}/" if p.is_dir() else p.name
-            for p in sorted(toolkit.workspace_dir.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
-            if not p.name.startswith(".") and p.name not in ("__pycache__", "node_modules", ".git")
-        ][:40]
-        if ws_entries:
-            ws_listing = f"\nActive workspace root files: {', '.join(ws_entries)}"
-    except OSError as exc:
-        logger.debug("[Agent] Could not snapshot workspace files: %s", exc)
-    full_system = f"{kenny_rules_prefix}{system_prompt.strip()}{ws_listing}\n\n{tool_guide}"
+    def _build_full_system() -> str:
+        ws_listing = format_workspace_file_listing(toolkit.workspace_dir)
+        return f"{kenny_rules_prefix}{system_prompt.strip()}\n{ws_listing}\n\n{tool_guide}"
+
+    full_system = _build_full_system()
     working_messages = list(messages)
     emitted_any_visible_text = False
     # Guard against models retrying the exact same failing or identical consecutive tool call
@@ -3217,127 +3500,338 @@ async def run_agent_stream(
     allowed_tool_names: frozenset[str] = frozenset(
         t for t in KNOWN_TOOL_NAMES if browser_enabled or t not in BROWSER_TOOL_NAMES
     )
-    for step in range(max_steps):
-        structured_tool_calls: list[tuple[str, dict[str, Any]]] = []
-        last_meta: dict[str, Any] | None = None
-        turn_text = ""
-        turn_finish_reason: str | None = None
-        turn_cont_used = 0
-        stream_filter = _ToolTagStreamFilter(allowed_tools=allowed_tool_names)
+    active_run_session = run_session if run_session is not None else toolkit.run_session
+    owns_run_session = False
+    if active_run_session is None:
+        active_run_session = start_run(
+            toolkit.workspace_dir,
+            label=latest_user_prompt[:160],
+        )
+        owns_run_session = True
+    try:
+        for step in range(max_steps):
+            full_system = _build_full_system()
+            structured_tool_calls: list[tuple[str, dict[str, Any]]] = []
+            last_meta: dict[str, Any] | None = None
+            turn_text = ""
+            turn_finish_reason: str | None = None
+            turn_cont_used = 0
+            stream_filter = _ToolTagStreamFilter(allowed_tools=allowed_tool_names)
 
-        stream_kwargs: dict[str, Any] = {
-            "model": model,
-            "messages": working_messages,
-            "system_prompt": full_system,
-            "max_tokens": max_tokens,
-            "previous_interaction_id": None,
-        }
-        if use_native_tools and active_openai_tools:
-            stream_kwargs["tools"] = active_openai_tools
-            try:
-                if "tool_choice" in inspect.signature(provider.stream_chat).parameters:
-                    stream_kwargs["tool_choice"] = "auto"
-            except (TypeError, ValueError) as exc:
-                logger.debug("[Agent] Could not inspect stream_chat signature for tool_choice: %s", exc)
-        if images and step == 0:
-            stream_kwargs["images"] = images
-        if thinking_enabled is not None and provider_accepts_thinking:
-            stream_kwargs["thinking_enabled"] = thinking_enabled
-        if prefer_xml_file_write and getattr(provider, "name", "") == "local":
-            # Agent Mode on local models defaults to low temperature (0.15) for deterministic tool calls
-            from .providers.local import AGENT_DEFAULT_TEMPERATURE
+            stream_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": working_messages,
+                "system_prompt": full_system,
+                "max_tokens": max_tokens,
+                "previous_interaction_id": None,
+            }
+            if use_native_tools and active_openai_tools:
+                stream_kwargs["tools"] = active_openai_tools
+                try:
+                    if "tool_choice" in inspect.signature(provider.stream_chat).parameters:
+                        stream_kwargs["tool_choice"] = "auto"
+                except (TypeError, ValueError) as exc:
+                    logger.debug("[Agent] Could not inspect stream_chat signature for tool_choice: %s", exc)
+            if images and step == 0:
+                stream_kwargs["images"] = images
+            if thinking_enabled is not None and provider_accepts_thinking:
+                stream_kwargs["thinking_enabled"] = thinking_enabled
+            if prefer_xml_file_write and getattr(provider, "name", "") == "local":
+                # Agent Mode on local models defaults to low temperature (0.15) for deterministic tool calls
+                from .providers.local import AGENT_DEFAULT_TEMPERATURE
 
-            prov_temp = getattr(provider, "temperature", None)
-            if prov_temp is None or float(prov_temp) > 0.2:
-                stream_kwargs["temperature_override"] = AGENT_DEFAULT_TEMPERATURE
+                prov_temp = getattr(provider, "temperature", None)
+                if prov_temp is None or float(prov_temp) > 0.2:
+                    stream_kwargs["temperature_override"] = AGENT_DEFAULT_TEMPERATURE
 
-        async for ev in _stream_with_chunked_continuation(
-            base_kwargs=stream_kwargs,
-            stream_filter=stream_filter,
-        ):
-            ev_type = ev.get("type")
-            if ev_type == "_turn_complete":
-                turn_text = str(ev.get("text") or "")
-                turn_finish_reason = ev.get("finish_reason")
-                turn_cont_used = int(ev.get("auto_continuations_used") or 0)
-                if ev.get("last_meta"):
-                    last_meta = ev["last_meta"]
-            elif ev_type == "delta":
+            async for ev in _stream_with_chunked_continuation(
+                base_kwargs=stream_kwargs,
+                stream_filter=stream_filter,
+            ):
+                ev_type = ev.get("type")
+                if ev_type == "_turn_complete":
+                    turn_text = str(ev.get("text") or "")
+                    turn_finish_reason = ev.get("finish_reason")
+                    turn_cont_used = int(ev.get("auto_continuations_used") or 0)
+                    if ev.get("last_meta"):
+                        last_meta = ev["last_meta"]
+                elif ev_type == "delta":
+                    emitted_any_visible_text = True
+                    yield ev
+                elif ev_type == "tool_call":
+                    t_name = str(ev.get("tool") or "").strip()
+                    t_args = ev.get("args") if isinstance(ev.get("args"), dict) else {}
+                    if t_name:
+                        structured_tool_calls.append((t_name, t_args))
+                elif ev_type in ("thinking", "thinking_start", "thinking_end", "status", "debug", "meta"):
+                    yield ev
+
+            rem = stream_filter.flush()
+            if rem:
                 emitted_any_visible_text = True
-                yield ev
-            elif ev_type == "tool_call":
-                t_name = str(ev.get("tool") or "").strip()
-                t_args = ev.get("args") if isinstance(ev.get("args"), dict) else {}
-                if t_name:
-                    structured_tool_calls.append((t_name, t_args))
-            elif ev_type in ("thinking", "thinking_start", "thinking_end", "status", "debug", "meta"):
-                yield ev
+                yield {"type": "delta", "text": rem}
 
-        rem = stream_filter.flush()
-        if rem:
-            emitted_any_visible_text = True
-            yield {"type": "delta", "text": rem}
-
-        calls_to_run: list[tuple[str, dict[str, Any]]] = list(structured_tool_calls)
-        invoke_fallback_records: list[dict[str, Any]] = []
-        cleaned_turn_text = turn_text
-        if not calls_to_run:
-            # First try Kenny's primary XML/JSON formats, excluding <invoke> fallback so we can log it explicitly
-            primary_single = parse_all_tool_calls(turn_text, allowed_tools=set())
-            if primary_single:
-                calls_to_run.extend(primary_single)
-            else:
-                invoke_fallback_records, cleaned_turn_text = parse_invoke_xml_tool_calls(
-                    turn_text, allowed_tools=allowed_tool_names
-                )
-                if invoke_fallback_records:
-                    calls_to_run = [(c["tool"], c["args"]) for c in invoke_fallback_records]
-                    logger.info(
-                        "[Agent] XML <invoke> fallback parsed %d call(s): %s",
-                        len(invoke_fallback_records),
-                        [(c["id"], c["tool"]) for c in invoke_fallback_records],
+            calls_to_run: list[tuple[str, dict[str, Any]]] = list(structured_tool_calls)
+            invoke_fallback_records: list[dict[str, Any]] = []
+            cleaned_turn_text = turn_text
+            if not calls_to_run:
+                # First try Kenny's primary XML/JSON formats, excluding <invoke> fallback so we can log it explicitly
+                primary_single = parse_all_tool_calls(turn_text, allowed_tools=set())
+                if primary_single:
+                    calls_to_run.extend(primary_single)
+                else:
+                    invoke_fallback_records, cleaned_turn_text = parse_invoke_xml_tool_calls(
+                        turn_text, allowed_tools=allowed_tool_names
                     )
-                    dbg_payload = {
-                        "stage": "xml_invoke_fallback",
+                    if invoke_fallback_records:
+                        calls_to_run = [(c["tool"], c["args"]) for c in invoke_fallback_records]
+                        logger.info(
+                            "[Agent] XML <invoke> fallback parsed %d call(s): %s",
+                            len(invoke_fallback_records),
+                            [(c["id"], c["tool"]) for c in invoke_fallback_records],
+                        )
+                        dbg_payload = {
+                            "stage": "xml_invoke_fallback",
+                            "step": step + 1,
+                            "count": len(invoke_fallback_records),
+                            "calls": [
+                                {"id": c["id"], "tool": c["tool"], "args_keys": list(c["args"].keys())}
+                                for c in invoke_fallback_records
+                            ],
+                        }
+                        record_debug(
+                            "agent",
+                            f"XML <invoke> fallback triggered ({len(invoke_fallback_records)} call(s)): "
+                            + ", ".join(f"{c['tool']}[{c['id']}]" for c in invoke_fallback_records),
+                            level="INFO",
+                            details=dbg_payload,
+                        )
+                        if is_debug_enabled():
+                            yield {"type": "debug", **dbg_payload}
+
+            # Safety net: handle truncated XML file tag or fenced code block after read_workspace_file
+            if not calls_to_run and not has_written_file:
+                unclosed_tag = has_unclosed_write_tag(turn_text) if prefer_xml_file_write else None
+                if unclosed_tag:
+                    warn_msg = (
+                        f"⚠️ Warning: `{unclosed_tag}` output was truncated before the closing tag, "
+                        f"so the file was not overwritten. Increase `max_tokens`, enable Auto-continue, "
+                        f"or use a smaller surgical patch edit."
+                    )
+                    record_debug(
+                        "agent",
+                        warn_msg,
+                        level="WARNING",
+                        details={
+                            "unclosed_tag": unclosed_tag,
+                            "turn_len": len(turn_text),
+                            "finish_reason": turn_finish_reason,
+                            "auto_continuations_used": turn_cont_used,
+                        },
+                    )
+                    yield {"type": "delta", "text": ("\n\n" if emitted_any_visible_text else "") + warn_msg}
+                    if turn_finish_reason == "length":
+                        yield {
+                            "type": "truncated",
+                            "finish_reason": "length",
+                            "auto_continuations_used": turn_cont_used,
+                        }
+                    if last_meta:
+                        yield last_meta
+                    yield {"type": "done"}
+                    return
+
+                if last_read_file is not None and extract_fenced_code_block(turn_text):
+                    record_debug(
+                        "agent",
+                        f"Suggesting one-click Apply to '{last_read_file}' for fenced code block in response",
+                        level="INFO",
+                        details={"target_path": last_read_file},
+                    )
+                    yield {"type": "apply_suggestion", "path": last_read_file}
+
+                # Smart Markdown file-block fallback for local models that print labeled files in chat
+                if prefer_xml_file_write and getattr(provider, "name", "") == "local":
+                    md_files = extract_markdown_labeled_files(turn_text)
+                    if md_files:
+                        calls_to_run = [
+                            ("write_workspace_file", {"path": fp, "content": content})
+                            for fp, content in md_files
+                        ]
+                        record_debug(
+                            "agent",
+                            f"Smart Markdown fallback extracted {len(md_files)} file(s): "
+                            + ", ".join(fp for fp, _ in md_files),
+                            level="INFO",
+                            details={"stage": "markdown_file_fallback", "files": [fp for fp, _ in md_files]},
+                        )
+                    elif (
+                        not has_written_file
+                        and edit_retry_nudges_used < 1
+                        and (step + 1) < max_steps
+                        and extract_fenced_code_block(turn_text)
+                    ):
+                        edit_retry_nudges_used += 1
+                        nudge_text = (
+                            "You printed code in chat without saving files. "
+                            'Output <write_file path="filename">...</write_file> blocks now. '
+                            "Do not run terminal commands until files exist."
+                        )
+                        record_debug(
+                            "agent",
+                            "Unlabeled code block in local Agent Mode; sending corrective write_file nudge.",
+                            level="INFO",
+                            details={"stage": "unlabeled_code_nudge", "step": step + 1},
+                        )
+                        working_messages.append(
+                            ChatMessage(role="assistant", content=turn_text.strip()[:2000])
+                        )
+                        working_messages.append(ChatMessage(role="user", content=nudge_text))
+                        if emitted_any_visible_text:
+                            yield {"type": "delta", "text": "\n\n"}
+                        continue
+
+            if not calls_to_run:
+                # Detect accidental pseudo-tool text (e.g. "Called tool(s): write_workspace_file(...)")
+                pseudo_match = re.search(
+                    r"\bCalled\s+tool\(s\)\s*:\s*([a-zA-Z0-9_]+)\s*\(",
+                    turn_text,
+                    flags=re.IGNORECASE,
+                )
+                if pseudo_match:
+                    pseudo_tool = pseudo_match.group(1)
+                    pseudo_diag = {
+                        "stage": "pseudo_tool_leak",
+                        "detected_tool": pseudo_tool,
+                        "provider": getattr(provider, "name", "unknown"),
+                        "model": model,
                         "step": step + 1,
-                        "count": len(invoke_fallback_records),
-                        "calls": [
-                            {"id": c["id"], "tool": c["tool"], "args_keys": list(c["args"].keys())}
-                            for c in invoke_fallback_records
-                        ],
+                        "turn_len": len(turn_text),
+                        "preview": turn_text[:300],
+                    }
+                    logger.warning(
+                        "[Agent] Model emitted pseudo-tool prose 'Called tool(s): %s(...)' instead of XML tag",
+                        pseudo_tool,
+                    )
+                    record_debug(
+                        "agent",
+                        f"Model emitted pseudo-tool text 'Called tool(s): {pseudo_tool}(...)' instead of valid XML tool tag.",
+                        level="WARNING",
+                        details=pseudo_diag,
+                    )
+                    if is_debug_enabled():
+                        yield {"type": "debug", **pseudo_diag}
+                    if (
+                        prefer_xml_file_write
+                        and not has_written_file
+                        and edit_retry_nudges_used < max_edit_retry_nudges
+                        and (step + 1) < max_steps
+                    ):
+                        edit_retry_nudges_used += 1
+                        working_messages.append(
+                            ChatMessage(
+                                role="assistant",
+                                content="I tried to describe a tool call in plain text instead of invoking it.",
+                            )
+                        )
+                        working_messages.append(
+                            ChatMessage(
+                                role="user",
+                                content=(
+                                    f"STOP: Do NOT write `Called tool(s): {pseudo_tool}(...)` or JSON in prose. "
+                                    f"To actually create or update a file, output ONLY the valid XML tag:\n"
+                                    '<write_workspace_file path="index.html">\n...full file content...\n</write_workspace_file>'
+                                ),
+                            )
+                        )
+                        if emitted_any_visible_text:
+                            yield {"type": "delta", "text": "\n\n"}
+                        continue
+
+                # Automatic capped follow-up retry turn if a prior <edit_workspace_file> failed
+                # and the file has now been read, yet the model stopped at a prose explanation.
+                retry_target = pending_retry_edit_file
+                if (
+                    retry_target is None
+                    and last_read_file is not None
+                    and _norm_rel_key(last_read_file) in failed_edit_files
+                ):
+                    retry_target = last_read_file
+
+                if (
+                    retry_target is not None
+                    and not has_written_file
+                    and edit_retry_nudges_used < max_edit_retry_nudges
+                    and (step + 1) < max_steps
+                ):
+                    edit_retry_nudges_used += 1
+                    nudge_msg = (
+                        f"You have now read `{retry_target}`. Apply the fix immediately using "
+                        f'<edit_workspace_file path="{retry_target}"> with exact lines copied verbatim '
+                        f"from the file output above — do not just describe it."
+                    )
+                    nudge_diag = {
+                        "stage": "edit_retry_nudge",
+                        "target_file": retry_target,
+                        "retry_attempt": edit_retry_nudges_used,
+                        "max_retries": max_edit_retry_nudges,
+                        "step": step + 1,
                     }
                     record_debug(
                         "agent",
-                        f"XML <invoke> fallback triggered ({len(invoke_fallback_records)} call(s)): "
-                        + ", ".join(f"{c['tool']}[{c['id']}]" for c in invoke_fallback_records),
+                        f"Auto-retry nudge {edit_retry_nudges_used}/{max_edit_retry_nudges} for '{retry_target}' after failed patch + read",
                         level="INFO",
-                        details=dbg_payload,
+                        details=nudge_diag,
                     )
                     if is_debug_enabled():
-                        yield {"type": "debug", **dbg_payload}
+                        yield {"type": "debug", **nudge_diag}
+                    assistant_history = strip_tool_blocks(turn_text) or "Described the planned fix."
+                    working_messages.append(ChatMessage(role="assistant", content=assistant_history))
+                    working_messages.append(ChatMessage(role="user", content=nudge_msg))
+                    if emitted_any_visible_text:
+                        yield {"type": "delta", "text": "\n\n"}
+                    continue
 
-        # Safety net: handle truncated XML file tag or fenced code block after read_workspace_file
-        if not calls_to_run and not has_written_file:
-            unclosed_tag = has_unclosed_write_tag(turn_text) if prefer_xml_file_write else None
-            if unclosed_tag:
-                warn_msg = (
-                    f"⚠️ Warning: `{unclosed_tag}` output was truncated before the closing tag, "
-                    f"so the file was not overwritten. Increase `max_tokens`, enable Auto-continue, "
-                    f"or use a smaller surgical patch edit."
-                )
-                record_debug(
-                    "agent",
-                    warn_msg,
-                    level="WARNING",
-                    details={
-                        "unclosed_tag": unclosed_tag,
-                        "turn_len": len(turn_text),
-                        "finish_reason": turn_finish_reason,
-                        "auto_continuations_used": turn_cont_used,
-                    },
-                )
-                yield {"type": "delta", "text": ("\n\n" if emitted_any_visible_text else "") + warn_msg}
+                # Detect stagnation in plain-text / empty code-block replies (no tool call)
+                plain_loop = loop_detector.record_no_tool_turn(turn_text)
+                if plain_loop and (step + 1) < max_steps:
+                    action, reason = plain_loop
+                    if action == "nudge":
+                        nudge_msg = (
+                            f"Loop detected ({reason}). Do NOT repeat the same plain-text or empty code block. "
+                            "Either emit a valid Kenny tool call to make progress, or write a clear final answer "
+                            "explaining why you are blocked."
+                        )
+                        record_debug("agent", f"Smart loop nudge: {reason}", level="WARNING", details={"stage": "loop_nudge", "step": step + 1, "reason": reason})
+                        if is_debug_enabled():
+                            yield {"type": "debug", "stage": "loop_nudge", "step": step + 1, "reason": reason}
+                        working_messages.append(ChatMessage(role="assistant", content=turn_text.strip() or "(empty code block)"))
+                        working_messages.append(ChatMessage(role="user", content=nudge_msg))
+                        if emitted_any_visible_text:
+                            yield {"type": "delta", "text": "\n\n"}
+                        continue
+                    stop_msg = f"⚠️ Stopped to prevent an infinite loop: {reason}."
+                    record_debug("agent", stop_msg, level="WARNING", details={"stage": "loop_stop", "step": step + 1, "reason": reason})
+                    yield {"type": "delta", "text": ("\n\n" if emitted_any_visible_text else "") + stop_msg}
+                    if last_meta:
+                        yield last_meta
+                    yield {"type": "done"}
+                    return
+
+                if not emitted_any_visible_text and written_files:
+                    parts_summary = []
+                    for p in written_files:
+                        pc = applied_patches_by_file.get(p)
+                        if pc:
+                            parts_summary.append(f"`{p}` ({pc} patch{'es' if pc != 1 else ''} applied)")
+                        else:
+                            parts_summary.append(f"`{p}`")
+                    yield {"type": "delta", "text": f"Updated {', '.join(parts_summary)}."}
                 if turn_finish_reason == "length":
+                    yield {
+                        "type": "delta",
+                        "text": "\n\n⚠️ Output stopped because the model reached its token/context limit.",
+                    }
                     yield {
                         "type": "truncated",
                         "finish_reason": "length",
@@ -3348,373 +3842,107 @@ async def run_agent_stream(
                 yield {"type": "done"}
                 return
 
-            if last_read_file is not None and extract_fenced_code_block(turn_text):
-                record_debug(
-                    "agent",
-                    f"Suggesting one-click Apply to '{last_read_file}' for fenced code block in response",
-                    level="INFO",
-                    details={"target_path": last_read_file},
-                )
-                yield {"type": "apply_suggestion", "path": last_read_file}
-
-        if not calls_to_run:
-            # Detect accidental pseudo-tool text (e.g. "Called tool(s): write_workspace_file(...)")
-            pseudo_match = re.search(
-                r"\bCalled\s+tool\(s\)\s*:\s*([a-zA-Z0-9_]+)\s*\(",
-                turn_text,
-                flags=re.IGNORECASE,
-            )
-            if pseudo_match:
-                pseudo_tool = pseudo_match.group(1)
-                pseudo_diag = {
-                    "stage": "pseudo_tool_leak",
-                    "detected_tool": pseudo_tool,
-                    "provider": getattr(provider, "name", "unknown"),
-                    "model": model,
-                    "step": step + 1,
-                    "turn_len": len(turn_text),
-                    "preview": turn_text[:300],
-                }
-                logger.warning(
-                    "[Agent] Model emitted pseudo-tool prose 'Called tool(s): %s(...)' instead of XML tag",
-                    pseudo_tool,
-                )
-                record_debug(
-                    "agent",
-                    f"Model emitted pseudo-tool text 'Called tool(s): {pseudo_tool}(...)' instead of valid XML tool tag.",
-                    level="WARNING",
-                    details=pseudo_diag,
-                )
-                if is_debug_enabled():
-                    yield {"type": "debug", **pseudo_diag}
-                if (
-                    prefer_xml_file_write
-                    and not has_written_file
-                    and edit_retry_nudges_used < max_edit_retry_nudges
-                    and (step + 1) < max_steps
-                ):
-                    edit_retry_nudges_used += 1
-                    working_messages.append(
-                        ChatMessage(
-                            role="assistant",
-                            content="I tried to describe a tool call in plain text instead of invoking it.",
+            result_blocks: list[str] = []
+            executed_summaries: list[str] = []
+            step_read_after_failed_edit: str | None = None
+            step_succeeded_file_edit = False
+            step_succeeded_render_html = False
+            step_succeeded_create_office = False
+            step_office_correction_needed = False
+            step_office_exhausted_errors: list[str] = []
+            step_loop_nudge_reason: str | None = None
+            step_loop_stop_reason: str | None = None
+            for tool_name, tool_args in calls_to_run:
+                norm_call_args = normalize_tool_args(tool_name, tool_args)
+                call_sig = (tool_name, json.dumps(norm_call_args, sort_keys=True, ensure_ascii=False))
+                prev_failures = failed_call_counts.get(call_sig, 0)
+                yield {"type": "tool_start", "step": step + 1, "tool": tool_name, "args": tool_args}
+                call_loop = loop_detector.check_tool_call_repeat(call_sig)
+                if call_loop is not None:
+                    action, reason = call_loop
+                    if action == "stop":
+                        step_loop_stop_reason = reason
+                        stop_err = f"Stopped to prevent an infinite loop: {reason}."
+                        record_debug(
+                            "agent",
+                            stop_err,
+                            level="WARNING",
+                            details={"stage": "loop_stop", "step": step + 1, "tool": tool_name, "reason": reason},
                         )
-                    )
-                    working_messages.append(
-                        ChatMessage(
-                            role="user",
-                            content=(
-                                f"STOP: Do NOT write `Called tool(s): {pseudo_tool}(...)` or JSON in prose. "
-                                f"To actually create or update a file, output ONLY the valid XML tag:\n"
-                                '<write_workspace_file path="index.html">\n...full file content...\n</write_workspace_file>'
-                            ),
-                        )
-                    )
-                    if emitted_any_visible_text:
-                        yield {"type": "delta", "text": "\n\n"}
-                    continue
-
-            # Automatic capped follow-up retry turn if a prior <edit_workspace_file> failed
-            # and the file has now been read, yet the model stopped at a prose explanation.
-            retry_target = pending_retry_edit_file
-            if (
-                retry_target is None
-                and last_read_file is not None
-                and _norm_rel_key(last_read_file) in failed_edit_files
-            ):
-                retry_target = last_read_file
-
-            if (
-                retry_target is not None
-                and not has_written_file
-                and edit_retry_nudges_used < max_edit_retry_nudges
-                and (step + 1) < max_steps
-            ):
-                edit_retry_nudges_used += 1
-                nudge_msg = (
-                    f"You have now read `{retry_target}`. Apply the fix immediately using "
-                    f'<edit_workspace_file path="{retry_target}"> with exact lines copied verbatim '
-                    f"from the file output above — do not just describe it."
-                )
-                nudge_diag = {
-                    "stage": "edit_retry_nudge",
-                    "target_file": retry_target,
-                    "retry_attempt": edit_retry_nudges_used,
-                    "max_retries": max_edit_retry_nudges,
-                    "step": step + 1,
-                }
-                record_debug(
-                    "agent",
-                    f"Auto-retry nudge {edit_retry_nudges_used}/{max_edit_retry_nudges} for '{retry_target}' after failed patch + read",
-                    level="INFO",
-                    details=nudge_diag,
-                )
-                if is_debug_enabled():
-                    yield {"type": "debug", **nudge_diag}
-                assistant_history = strip_tool_blocks(turn_text) or "Described the planned fix."
-                working_messages.append(ChatMessage(role="assistant", content=assistant_history))
-                working_messages.append(ChatMessage(role="user", content=nudge_msg))
-                if emitted_any_visible_text:
-                    yield {"type": "delta", "text": "\n\n"}
-                continue
-
-            # Detect stagnation in plain-text / empty code-block replies (no tool call)
-            plain_loop = loop_detector.record_no_tool_turn(turn_text)
-            if plain_loop and (step + 1) < max_steps:
-                action, reason = plain_loop
-                if action == "nudge":
-                    nudge_msg = (
-                        f"Loop detected ({reason}). Do NOT repeat the same plain-text or empty code block. "
-                        "Either emit a valid Kenny tool call to make progress, or write a clear final answer "
-                        "explaining why you are blocked."
-                    )
-                    record_debug("agent", f"Smart loop nudge: {reason}", level="WARNING", details={"stage": "loop_nudge", "step": step + 1, "reason": reason})
-                    if is_debug_enabled():
-                        yield {"type": "debug", "stage": "loop_nudge", "step": step + 1, "reason": reason}
-                    working_messages.append(ChatMessage(role="assistant", content=turn_text.strip() or "(empty code block)"))
-                    working_messages.append(ChatMessage(role="user", content=nudge_msg))
-                    if emitted_any_visible_text:
-                        yield {"type": "delta", "text": "\n\n"}
-                    continue
-                stop_msg = f"⚠️ Stopped to prevent an infinite loop: {reason}."
-                record_debug("agent", stop_msg, level="WARNING", details={"stage": "loop_stop", "step": step + 1, "reason": reason})
-                yield {"type": "delta", "text": ("\n\n" if emitted_any_visible_text else "") + stop_msg}
-                if last_meta:
-                    yield last_meta
-                yield {"type": "done"}
-                return
-
-            if not emitted_any_visible_text and written_files:
-                parts_summary = []
-                for p in written_files:
-                    pc = applied_patches_by_file.get(p)
-                    if pc:
-                        parts_summary.append(f"`{p}` ({pc} patch{'es' if pc != 1 else ''} applied)")
+                        tool_result = {"ok": False, "tool": tool_name, "loop_blocked": True, "error": stop_err}
                     else:
-                        parts_summary.append(f"`{p}`")
-                yield {"type": "delta", "text": f"Updated {', '.join(parts_summary)}."}
-            if turn_finish_reason == "length":
-                yield {
-                    "type": "delta",
-                    "text": "\n\n⚠️ Output stopped because the model reached its token/context limit.",
-                }
-                yield {
-                    "type": "truncated",
-                    "finish_reason": "length",
-                    "auto_continuations_used": turn_cont_used,
-                }
-            if last_meta:
-                yield last_meta
-            yield {"type": "done"}
-            return
-
-        result_blocks: list[str] = []
-        executed_summaries: list[str] = []
-        step_read_after_failed_edit: str | None = None
-        step_succeeded_file_edit = False
-        step_succeeded_render_html = False
-        step_succeeded_create_office = False
-        step_office_correction_needed = False
-        step_office_exhausted_errors: list[str] = []
-        step_loop_nudge_reason: str | None = None
-        step_loop_stop_reason: str | None = None
-        for tool_name, tool_args in calls_to_run:
-            norm_call_args = normalize_tool_args(tool_name, tool_args)
-            call_sig = (tool_name, json.dumps(norm_call_args, sort_keys=True, ensure_ascii=False))
-            prev_failures = failed_call_counts.get(call_sig, 0)
-            yield {"type": "tool_start", "step": step + 1, "tool": tool_name, "args": tool_args}
-            call_loop = loop_detector.check_tool_call_repeat(call_sig)
-            if call_loop is not None:
-                action, reason = call_loop
-                if action == "stop":
-                    step_loop_stop_reason = reason
-                    stop_err = f"Stopped to prevent an infinite loop: {reason}."
-                    record_debug(
-                        "agent",
-                        stop_err,
-                        level="WARNING",
-                        details={"stage": "loop_stop", "step": step + 1, "tool": tool_name, "reason": reason},
-                    )
-                    tool_result = {"ok": False, "tool": tool_name, "loop_blocked": True, "error": stop_err}
+                        step_loop_nudge_reason = reason
+                        repeat_nudge = (
+                            f"Loop detected ({reason}). Do NOT repeat the exact same tool call. "
+                            "Change your approach/arguments or report clearly to the user why you are blocked."
+                        )
+                        record_debug(
+                            "agent",
+                            f"Smart loop nudge: {reason}",
+                            level="WARNING",
+                            details={"stage": "loop_nudge", "step": step + 1, "tool": tool_name, "reason": reason},
+                        )
+                        if is_debug_enabled():
+                            yield {"type": "debug", "stage": "loop_nudge", "step": step + 1, "tool": tool_name, "reason": reason}
+                        tool_result = {
+                            "ok": False,
+                            "tool": tool_name,
+                            "loop_blocked": True,
+                            "error": repeat_nudge,
+                        }
                 else:
-                    step_loop_nudge_reason = reason
-                    repeat_nudge = (
-                        f"Loop detected ({reason}). Do NOT repeat the exact same tool call. "
-                        "Change your approach/arguments or report clearly to the user why you are blocked."
-                    )
-                    record_debug(
-                        "agent",
-                        f"Smart loop nudge: {reason}",
-                        level="WARNING",
-                        details={"stage": "loop_nudge", "step": step + 1, "tool": tool_name, "reason": reason},
-                    )
-                    if is_debug_enabled():
-                        yield {"type": "debug", "stage": "loop_nudge", "step": step + 1, "tool": tool_name, "reason": reason}
-                    tool_result = {
-                        "ok": False,
-                        "tool": tool_name,
-                        "loop_blocked": True,
-                        "error": repeat_nudge,
-                    }
-            else:
-                terminal_pre_approved = False
-                if tool_name == "ssh_run":
-                    norm_ssh = normalize_tool_args(tool_name, tool_args)
-                    ssh_cmd = str(norm_ssh.get("cmd") or "")
-                    ssh_host = str(norm_ssh.get("host") or os.environ.get("KENNY_SSH_HOST", "")).strip()
-                    ssh_cwd = str(norm_ssh.get("cwd") or os.environ.get("KENNY_SSH_CWD", "")).strip()
-                    try:
-                        ssh_timeout = float(norm_ssh.get("timeout", 60.0))
-                    except (TypeError, ValueError):
-                        ssh_timeout = 60.0
-                    decision = toolkit.evaluate_terminal_command(ssh_cmd)
-                    if decision.action == "confirm":
-                        pending = toolkit.terminal_approval_manager.create(
-                            command=ssh_cmd,
-                            shell="ssh",
-                            cwd=f"{ssh_host}:{ssh_cwd}",
-                            timeout=ssh_timeout,
-                        )
-                        yield {
-                            "type": "terminal_confirm_request",
-                            "step": step + 1,
-                            "approval_id": pending.approval_id,
-                            "command": ssh_cmd,
-                            "shell": "ssh",
-                            "host": ssh_host,
-                            "remote_cwd": ssh_cwd,
-                            "cwd": f"{ssh_host}:{ssh_cwd}",
-                        }
+                    terminal_pre_approved = False
+                    if tool_name == "ssh_run":
+                        norm_ssh = normalize_tool_args(tool_name, tool_args)
+                        ssh_cmd = str(norm_ssh.get("cmd") or "")
+                        ssh_host = str(norm_ssh.get("host") or os.environ.get("KENNY_SSH_HOST", "")).strip()
+                        ssh_cwd = str(norm_ssh.get("cwd") or os.environ.get("KENNY_SSH_CWD", "")).strip()
                         try:
-                            approved = await toolkit.terminal_approval_manager.wait_for_decision(pending.approval_id)
-                        except asyncio.CancelledError:
-                            toolkit.terminal_approval_manager.cancel(pending.approval_id)
-                            raise
-                        if approved is True:
-                            terminal_pre_approved = True
-                        else:
-                            deny_reason = (
-                                "Користувач відхилив виконання SSH-команди."
-                                if approved is False
-                                else "Час очікування підтвердження SSH-команди вичерпано."
-                            )
-                            tool_result = {
-                                "ok": False,
-                                "tool": tool_name,
-                                "denied": True,
-                                "command": ssh_cmd,
-                                "host": ssh_host,
-                                "cwd": ssh_cwd,
-                                "error": deny_reason,
-                            }
-                            yield {"type": "tool_result", "step": step + 1, "tool": tool_name, "output": tool_result}
-                            executed_summaries.append(f"{tool_name}({ssh_host}:{ssh_cmd[:120]}) [denied]")
-                            result_blocks.append(
-                                f'<kenny_tool_result tool="{tool_name}">\n'
-                                f"{json.dumps(tool_result, ensure_ascii=False, indent=2)}\n"
-                                "</kenny_tool_result>"
-                            )
-                            continue
-
-                if tool_name == "run_windows_terminal":
-                    norm_term = normalize_tool_args(tool_name, tool_args)
-                    term_cmd = str(norm_term.get("command") or "").strip()
-                    term_shell = str(norm_term.get("shell") or toolkit.terminal.default_shell).strip().lower()
-                    term_timeout = float(norm_term.get("timeout", 30.0))
-                    decision = toolkit.evaluate_terminal_command(term_cmd)
-                    if decision.action == "confirm":
-                        pending = toolkit.terminal_approval_manager.create(
-                            command=term_cmd,
-                            shell=term_shell,
-                            cwd=str(toolkit.terminal.cwd),
-                            timeout=term_timeout,
-                        )
-                        yield {
-                            "type": "terminal_confirm_request",
-                            "step": step + 1,
-                            "approval_id": pending.approval_id,
-                            "command": term_cmd,
-                            "shell": term_shell,
-                            "cwd": str(toolkit.terminal.cwd),
-                        }
-                        try:
-                            approved = await toolkit.terminal_approval_manager.wait_for_decision(pending.approval_id)
-                        except asyncio.CancelledError:
-                            toolkit.terminal_approval_manager.cancel(pending.approval_id)
-                            raise
-                        if approved is True:
-                            terminal_pre_approved = True
-                        else:
-                            deny_reason = (
-                                "Користувач відхилив виконання команди в терміналі."
-                                if approved is False
-                                else "Час очікування підтвердження команди вичерпано."
-                            )
-                            tool_result = {
-                                "ok": False,
-                                "tool": tool_name,
-                                "denied": True,
-                                "command": term_cmd,
-                                "error": deny_reason,
-                            }
-                            yield {"type": "tool_result", "step": step + 1, "tool": tool_name, "output": tool_result}
-                            executed_summaries.append(f"{tool_name}({term_cmd[:120]}) [denied]")
-                            result_blocks.append(
-                                f'<kenny_tool_result tool="{tool_name}">\n'
-                                f"{json.dumps(tool_result, ensure_ascii=False, indent=2)}\n"
-                                "</kenny_tool_result>"
-                            )
-                            continue
-
-                if tool_name in ("browser_click", "browser_type"):
-                    pol = toolkit.get_terminal_policy()
-                    if not bool(pol.get("turbo_mode", False)):
-                        raw_enter = tool_args.get("enter", False)
-                        press_enter = (
-                            raw_enter.strip().lower() in ("1", "true", "yes")
-                            if isinstance(raw_enter, str)
-                            else bool(raw_enter)
-                        )
-                        needs_confirm, reason = toolkit.browser_tool.is_potentially_destructive(
-                            tool_name,
-                            ref=str(tool_args.get("ref") or ""),
-                            enter=press_enter,
-                        )
-                        if needs_confirm:
-                            action_desc = f"{tool_name}: {reason}"
+                            ssh_timeout = float(norm_ssh.get("timeout", 60.0))
+                        except (TypeError, ValueError):
+                            ssh_timeout = 60.0
+                        decision = toolkit.evaluate_terminal_command(ssh_cmd)
+                        if decision.action == "confirm":
                             pending = toolkit.terminal_approval_manager.create(
-                                command=action_desc,
-                                shell="browser",
-                                cwd=str(toolkit.terminal.cwd),
-                                timeout=30.0,
+                                command=ssh_cmd,
+                                shell="ssh",
+                                cwd=f"{ssh_host}:{ssh_cwd}",
+                                timeout=ssh_timeout,
                             )
                             yield {
                                 "type": "terminal_confirm_request",
                                 "step": step + 1,
                                 "approval_id": pending.approval_id,
-                                "command": action_desc,
-                                "shell": "browser",
-                                "cwd": str(toolkit.terminal.cwd),
+                                "command": ssh_cmd,
+                                "shell": "ssh",
+                                "host": ssh_host,
+                                "remote_cwd": ssh_cwd,
+                                "cwd": f"{ssh_host}:{ssh_cwd}",
                             }
                             try:
                                 approved = await toolkit.terminal_approval_manager.wait_for_decision(pending.approval_id)
                             except asyncio.CancelledError:
                                 toolkit.terminal_approval_manager.cancel(pending.approval_id)
                                 raise
-                            if approved is not True:
+                            if approved is True:
+                                terminal_pre_approved = True
+                            else:
                                 deny_reason = (
-                                    "Користувач відхилив дію в браузері."
+                                    "Користувач відхилив виконання SSH-команди."
                                     if approved is False
-                                    else "Час очікування підтвердження дії в браузері вичерпано."
+                                    else "Час очікування підтвердження SSH-команди вичерпано."
                                 )
                                 tool_result = {
                                     "ok": False,
                                     "tool": tool_name,
                                     "denied": True,
+                                    "command": ssh_cmd,
+                                    "host": ssh_host,
+                                    "cwd": ssh_cwd,
                                     "error": deny_reason,
                                 }
                                 yield {"type": "tool_result", "step": step + 1, "tool": tool_name, "output": tool_result}
-                                executed_summaries.append(f"{tool_name} [denied]")
+                                executed_summaries.append(f"{tool_name}({ssh_host}:{ssh_cmd[:120]}) [denied]")
                                 result_blocks.append(
                                     f'<kenny_tool_result tool="{tool_name}">\n'
                                     f"{json.dumps(tool_result, ensure_ascii=False, indent=2)}\n"
@@ -3722,249 +3950,359 @@ async def run_agent_stream(
                                 )
                                 continue
 
-                tool_result = await toolkit.execute_tool(
-                    tool_name,
-                    tool_args,
-                    terminal_pre_approved=terminal_pre_approved,
-                )
-                err_loop = loop_detector.record_tool_result(tool_name, tool_result)
-                if err_loop is not None:
-                    e_action, e_reason = err_loop
-                    if e_action == "stop":
-                        step_loop_stop_reason = e_reason
-                        record_debug(
-                            "agent",
-                            f"Smart loop stop on repeated error: {e_reason}",
-                            level="WARNING",
-                            details={"stage": "loop_stop", "step": step + 1, "tool": tool_name, "reason": e_reason},
-                        )
-                    else:
-                        step_loop_nudge_reason = e_reason
-                        record_debug(
-                            "agent",
-                            f"Smart loop nudge on repeated error: {e_reason}",
-                            level="WARNING",
-                            details={"stage": "loop_nudge", "step": step + 1, "tool": tool_name, "reason": e_reason},
-                        )
-                        if is_debug_enabled():
-                            yield {"type": "debug", "stage": "loop_nudge", "step": step + 1, "tool": tool_name, "reason": e_reason}
-                if not tool_result.get("ok"):
-                    failed_call_counts[call_sig] = prev_failures + 1
-                    if tool_name == "edit_workspace_file":
-                        norm_fail = normalize_tool_args(tool_name, tool_args)
-                        f_path = str(norm_fail.get("path") or "").strip()
-                        if f_path:
-                            failed_edit_files.add(_norm_rel_key(f_path))
-                            if _norm_rel_key(f_path) in read_files_in_turn:
-                                pending_retry_edit_file = f_path
-                    elif tool_name == "create_office":
-                        norm_o = normalize_tool_args(tool_name, tool_args)
-                        o_path = str(norm_o.get("path") or "").strip()
-                        o_key = _norm_rel_key(o_path) or "__default__"
-                        retries_now = office_retries_by_path.get(o_key, 0) + 1
-                        office_retries_by_path[o_key] = retries_now
-                        o_err = str(tool_result.get("error") or "Unknown error")
-                        if retries_now <= max_office_retries:
-                            step_office_correction_needed = True
+                    if tool_name == "run_windows_terminal":
+                        norm_term = normalize_tool_args(tool_name, tool_args)
+                        term_cmd = str(norm_term.get("command") or "").strip()
+                        term_shell = str(norm_term.get("shell") or toolkit.terminal.default_shell).strip().lower()
+                        term_timeout = float(norm_term.get("timeout", 30.0))
+                        decision = toolkit.evaluate_terminal_command(term_cmd)
+                        if decision.action == "confirm":
+                            pending = toolkit.terminal_approval_manager.create(
+                                command=term_cmd,
+                                shell=term_shell,
+                                cwd=str(toolkit.terminal.cwd),
+                                timeout=term_timeout,
+                            )
+                            yield {
+                                "type": "terminal_confirm_request",
+                                "step": step + 1,
+                                "approval_id": pending.approval_id,
+                                "command": term_cmd,
+                                "shell": term_shell,
+                                "cwd": str(toolkit.terminal.cwd),
+                            }
+                            try:
+                                approved = await toolkit.terminal_approval_manager.wait_for_decision(pending.approval_id)
+                            except asyncio.CancelledError:
+                                toolkit.terminal_approval_manager.cancel(pending.approval_id)
+                                raise
+                            if approved is True:
+                                terminal_pre_approved = True
+                            else:
+                                deny_reason = (
+                                    "Користувач відхилив виконання команди в терміналі."
+                                    if approved is False
+                                    else "Час очікування підтвердження команди вичерпано."
+                                )
+                                tool_result = {
+                                    "ok": False,
+                                    "tool": tool_name,
+                                    "denied": True,
+                                    "command": term_cmd,
+                                    "error": deny_reason,
+                                }
+                                yield {"type": "tool_result", "step": step + 1, "tool": tool_name, "output": tool_result}
+                                executed_summaries.append(f"{tool_name}({term_cmd[:120]}) [denied]")
+                                result_blocks.append(
+                                    f'<kenny_tool_result tool="{tool_name}">\n'
+                                    f"{json.dumps(tool_result, ensure_ascii=False, indent=2)}\n"
+                                    "</kenny_tool_result>"
+                                )
+                                continue
+
+                    if tool_name in ("browser_click", "browser_type"):
+                        pol = toolkit.get_terminal_policy()
+                        if not bool(pol.get("turbo_mode", False)):
+                            raw_enter = tool_args.get("enter", False)
+                            press_enter = (
+                                raw_enter.strip().lower() in ("1", "true", "yes")
+                                if isinstance(raw_enter, str)
+                                else bool(raw_enter)
+                            )
+                            needs_confirm, reason = toolkit.browser_tool.is_potentially_destructive(
+                                tool_name,
+                                ref=str(tool_args.get("ref") or ""),
+                                enter=press_enter,
+                            )
+                            if needs_confirm:
+                                action_desc = f"{tool_name}: {reason}"
+                                pending = toolkit.terminal_approval_manager.create(
+                                    command=action_desc,
+                                    shell="browser",
+                                    cwd=str(toolkit.terminal.cwd),
+                                    timeout=30.0,
+                                )
+                                yield {
+                                    "type": "terminal_confirm_request",
+                                    "step": step + 1,
+                                    "approval_id": pending.approval_id,
+                                    "command": action_desc,
+                                    "shell": "browser",
+                                    "cwd": str(toolkit.terminal.cwd),
+                                }
+                                try:
+                                    approved = await toolkit.terminal_approval_manager.wait_for_decision(pending.approval_id)
+                                except asyncio.CancelledError:
+                                    toolkit.terminal_approval_manager.cancel(pending.approval_id)
+                                    raise
+                                if approved is not True:
+                                    deny_reason = (
+                                        "Користувач відхилив дію в браузері."
+                                        if approved is False
+                                        else "Час очікування підтвердження дії в браузері вичерпано."
+                                    )
+                                    tool_result = {
+                                        "ok": False,
+                                        "tool": tool_name,
+                                        "denied": True,
+                                        "error": deny_reason,
+                                    }
+                                    yield {"type": "tool_result", "step": step + 1, "tool": tool_name, "output": tool_result}
+                                    executed_summaries.append(f"{tool_name} [denied]")
+                                    result_blocks.append(
+                                        f'<kenny_tool_result tool="{tool_name}">\n'
+                                        f"{json.dumps(tool_result, ensure_ascii=False, indent=2)}\n"
+                                        "</kenny_tool_result>"
+                                    )
+                                    continue
+
+                    tool_result = await toolkit.execute_tool(
+                        tool_name,
+                        tool_args,
+                        terminal_pre_approved=terminal_pre_approved,
+                        run_session=active_run_session,
+                    )
+                    err_loop = loop_detector.record_tool_result(tool_name, tool_result)
+                    if err_loop is not None:
+                        e_action, e_reason = err_loop
+                        if e_action == "stop":
+                            step_loop_stop_reason = e_reason
                             record_debug(
                                 "agent",
-                                f"Retrying <create_office> in Agent Mode for {o_path or 'document'} ({retries_now}/{max_office_retries})",
+                                f"Smart loop stop on repeated error: {e_reason}",
                                 level="WARNING",
-                                details={"path": o_path, "error": o_err},
+                                details={"stage": "loop_stop", "step": step + 1, "tool": tool_name, "reason": e_reason},
                             )
                         else:
-                            step_office_exhausted_errors.append(f"{o_path or 'document'}: {o_err}")
-                else:
-                    failed_call_counts.pop(call_sig, None)
-                    if tool_name == "create_office":
-                        norm_ok_o = normalize_tool_args(tool_name, tool_args)
-                        o_key_ok = _norm_rel_key(str(norm_ok_o.get("path") or "")) or "__default__"
-                        office_retries_by_path.pop(o_key_ok, None)
-                    if tool_name == "read_workspace_file":
-                        norm_args = normalize_tool_args(tool_name, tool_args)
-                        read_path = str(norm_args.get("path") or "").strip()
-                        if read_path:
-                            last_read_file = read_path
-                            r_key = _norm_rel_key(read_path)
-                            read_files_in_turn.add(r_key)
-                            if r_key in failed_edit_files and not has_written_file:
-                                pending_retry_edit_file = read_path
-                                step_read_after_failed_edit = read_path
-                    elif tool_name in ("write_workspace_file", "edit_workspace_file", "render_html", "create_office"):
-                        has_written_file = True
-                        step_succeeded_file_edit = True
-                        if tool_name == "render_html":
-                            step_succeeded_render_html = True
+                            step_loop_nudge_reason = e_reason
+                            record_debug(
+                                "agent",
+                                f"Smart loop nudge on repeated error: {e_reason}",
+                                level="WARNING",
+                                details={"stage": "loop_nudge", "step": step + 1, "tool": tool_name, "reason": e_reason},
+                            )
+                            if is_debug_enabled():
+                                yield {"type": "debug", "stage": "loop_nudge", "step": step + 1, "tool": tool_name, "reason": e_reason}
+                    if not tool_result.get("ok"):
+                        failed_call_counts[call_sig] = prev_failures + 1
+                        if tool_name == "edit_workspace_file":
+                            norm_fail = normalize_tool_args(tool_name, tool_args)
+                            f_path = str(norm_fail.get("path") or "").strip()
+                            if f_path:
+                                failed_edit_files.add(_norm_rel_key(f_path))
+                                if _norm_rel_key(f_path) in read_files_in_turn:
+                                    pending_retry_edit_file = f_path
                         elif tool_name == "create_office":
-                            step_succeeded_create_office = True
-                        pending_retry_edit_file = None
-                        norm_w = normalize_tool_args(tool_name, tool_args)
-                        w_path = str(norm_w.get("path") or "").strip()
-                        if w_path:
-                            failed_edit_files.discard(_norm_rel_key(w_path))
-                            if w_path not in written_files:
-                                written_files.append(w_path)
-                            res_obj = tool_result.get("result") or {}
-                            if tool_name == "edit_workspace_file" and isinstance(res_obj, dict):
-                                applied_patches_by_file[w_path] = int(res_obj.get("patches_applied") or 1)
+                            norm_o = normalize_tool_args(tool_name, tool_args)
+                            o_path = str(norm_o.get("path") or "").strip()
+                            o_key = _norm_rel_key(o_path) or "__default__"
+                            retries_now = office_retries_by_path.get(o_key, 0) + 1
+                            office_retries_by_path[o_key] = retries_now
+                            o_err = str(tool_result.get("error") or "Unknown error")
+                            if retries_now <= max_office_retries:
+                                step_office_correction_needed = True
+                                record_debug(
+                                    "agent",
+                                    f"Retrying <create_office> in Agent Mode for {o_path or 'document'} ({retries_now}/{max_office_retries})",
+                                    level="WARNING",
+                                    details={"path": o_path, "error": o_err},
+                                )
+                            else:
+                                step_office_exhausted_errors.append(f"{o_path or 'document'}: {o_err}")
+                    else:
+                        failed_call_counts.pop(call_sig, None)
+                        if tool_name == "create_office":
+                            norm_ok_o = normalize_tool_args(tool_name, tool_args)
+                            o_key_ok = _norm_rel_key(str(norm_ok_o.get("path") or "")) or "__default__"
+                            office_retries_by_path.pop(o_key_ok, None)
+                        if tool_name == "read_workspace_file":
+                            norm_args = normalize_tool_args(tool_name, tool_args)
+                            read_path = str(norm_args.get("path") or "").strip()
+                            if read_path:
+                                last_read_file = read_path
+                                r_key = _norm_rel_key(read_path)
+                                read_files_in_turn.add(r_key)
+                                if r_key in failed_edit_files and not has_written_file:
+                                    pending_retry_edit_file = read_path
+                                    step_read_after_failed_edit = read_path
+                        elif tool_name in ("write_workspace_file", "edit_workspace_file", "delete_workspace_file", "render_html", "create_office"):
+                            has_written_file = True
+                            step_succeeded_file_edit = True
+                            if tool_name == "render_html":
+                                step_succeeded_render_html = True
+                            elif tool_name == "create_office":
+                                step_succeeded_create_office = True
+                            pending_retry_edit_file = None
+                            norm_w = normalize_tool_args(tool_name, tool_args)
+                            w_path = str(norm_w.get("path") or "").strip()
+                            if w_path:
+                                failed_edit_files.discard(_norm_rel_key(w_path))
+                                if w_path not in written_files:
+                                    written_files.append(w_path)
+                                res_obj = tool_result.get("result") or {}
+                                if tool_name == "edit_workspace_file" and isinstance(res_obj, dict):
+                                    applied_patches_by_file[w_path] = int(res_obj.get("patches_applied") or 1)
 
-            yield {"type": "tool_result", "step": step + 1, "tool": tool_name, "output": tool_result}
-            summary_args = json.dumps(tool_args, ensure_ascii=False)
-            if len(summary_args) > 480:
-                summary_args = summary_args[:480] + "...}"
-            executed_summaries.append(f"{tool_name}({summary_args})")
-            if (
-                tool_name == "read_workspace_file"
-                and tool_result.get("ok")
-                and isinstance(tool_result.get("result"), dict)
-            ):
-                res_obj = tool_result["result"]
-                file_content = str(res_obj.get("content") or "")
-                file_path_str = str(res_obj.get("path") or "")
-                truncated_note = "\n... [truncated]" if res_obj.get("truncated") else ""
-                if len(file_content) > 10000:
-                    file_content = file_content[:10000] + "\n... [truncated]"
-                result_blocks.append(
-                    f'<kenny_tool_result tool="read_workspace_file" path="{file_path_str}" ok="true">\n'
-                    f"{file_content}{truncated_note}\n"
-                    "</kenny_tool_result>"
+                yield {"type": "tool_result", "step": step + 1, "tool": tool_name, "output": tool_result}
+                summary_args = json.dumps(tool_args, ensure_ascii=False)
+                if len(summary_args) > 480:
+                    summary_args = summary_args[:480] + "...}"
+                executed_summaries.append(f"{tool_name}({summary_args})")
+                if (
+                    tool_name == "read_workspace_file"
+                    and tool_result.get("ok")
+                    and isinstance(tool_result.get("result"), dict)
+                ):
+                    res_obj = tool_result["result"]
+                    file_content = str(res_obj.get("content") or "")
+                    file_path_str = str(res_obj.get("path") or "")
+                    truncated_note = "\n... [truncated]" if res_obj.get("truncated") else ""
+                    if len(file_content) > 10000:
+                        file_content = file_content[:10000] + "\n... [truncated]"
+                    result_blocks.append(
+                        f'<kenny_tool_result tool="read_workspace_file" path="{file_path_str}" ok="true">\n'
+                        f"{file_content}{truncated_note}\n"
+                        "</kenny_tool_result>"
+                    )
+                elif (
+                    tool_name == "read_office"
+                    and tool_result.get("ok")
+                    and isinstance(tool_result.get("result"), dict)
+                ):
+                    res_obj = tool_result["result"]
+                    md_text = str(res_obj.get("markdown") or "")
+                    file_path_str = str(res_obj.get("path") or "")
+                    result_blocks.append(
+                        f'<kenny_tool_result tool="read_office" path="{file_path_str}" ok="true">\n'
+                        f"{md_text}\n"
+                        "</kenny_tool_result>"
+                    )
+                elif tool_name == "create_office" and not tool_result.get("ok"):
+                    norm_o_msg = normalize_tool_args(tool_name, tool_args)
+                    correction_prompt = format_office_correction_prompt(
+                        str(tool_result.get("error") or "Unknown error"),
+                        fmt=str(norm_o_msg.get("format") or ""),
+                        path=str(norm_o_msg.get("path") or ""),
+                    )
+                    result_blocks.append(
+                        f'<kenny_tool_result tool="create_office" ok="false">\n'
+                        f"{correction_prompt}\n"
+                        "</kenny_tool_result>"
+                    )
+                elif tool_result.get("loop_blocked"):
+                    result_blocks.append(
+                        f'<kenny_tool_result tool="{tool_name}">\n'
+                        f"{tool_result.get('error', '')}\n"
+                        "</kenny_tool_result>"
+                    )
+                else:
+                    serialized_res = json.dumps(tool_result, ensure_ascii=False, indent=2)
+                    if len(serialized_res) > 6000:
+                        serialized_res = serialized_res[:6000] + "\n... [truncated]"
+                    result_blocks.append(
+                        f"<kenny_tool_result tool=\"{tool_name}\">\n"
+                        f"{serialized_res}\n"
+                        "</kenny_tool_result>"
+                    )
+
+            if step_office_exhausted_errors:
+                fail_notice = (
+                    f"⚠️ File was NOT created after {max_office_retries} retries: "
+                    + "; ".join(step_office_exhausted_errors)
                 )
-            elif (
-                tool_name == "read_office"
-                and tool_result.get("ok")
-                and isinstance(tool_result.get("result"), dict)
-            ):
-                res_obj = tool_result["result"]
-                md_text = str(res_obj.get("markdown") or "")
-                file_path_str = str(res_obj.get("path") or "")
-                result_blocks.append(
-                    f'<kenny_tool_result tool="read_office" path="{file_path_str}" ok="true">\n'
-                    f"{md_text}\n"
-                    "</kenny_tool_result>"
+                record_debug(
+                    "agent",
+                    fail_notice,
+                    level="ERROR",
+                    details={"mode": "agent", "errors": step_office_exhausted_errors},
                 )
-            elif tool_name == "create_office" and not tool_result.get("ok"):
-                norm_o_msg = normalize_tool_args(tool_name, tool_args)
-                correction_prompt = format_office_correction_prompt(
-                    str(tool_result.get("error") or "Unknown error"),
-                    fmt=str(norm_o_msg.get("format") or ""),
-                    path=str(norm_o_msg.get("path") or ""),
+                yield {"type": "delta", "text": ("\n\n" if emitted_any_visible_text else "") + fail_notice}
+                if last_meta:
+                    yield last_meta
+                yield {"type": "done"}
+                return
+
+            if step_loop_stop_reason:
+                stop_notice = f"⚠️ Stopped to prevent an infinite loop: {step_loop_stop_reason}."
+                yield {"type": "delta", "text": ("\n\n" if emitted_any_visible_text else "") + stop_notice}
+                if last_meta:
+                    yield last_meta
+                yield {"type": "done"}
+                return
+
+            # Never inject "Called tool(s): name({...})" pseudo-syntax into assistant history,
+            # because models imitate that format in prose instead of emitting valid XML tool tags.
+            tool_names_ran = ", ".join(dict.fromkeys(tn for tn, _ in calls_to_run))
+            assistant_history = (
+                strip_tool_blocks(cleaned_turn_text, allowed_tools=allowed_tool_names)
+                or f"Executed workspace action ({tool_names_ran})."
+            )
+            working_messages.append(ChatMessage(role="assistant", content=assistant_history))
+            if step_loop_nudge_reason:
+                next_hint = (
+                    f"\nLoop detected ({step_loop_nudge_reason}). Change your approach immediately "
+                    "(try a different command, fix the root cause, or explain clearly to the user why you are blocked). "
+                    "Repeating the same failing action again will stop execution."
                 )
-                result_blocks.append(
-                    f'<kenny_tool_result tool="create_office" ok="false">\n'
-                    f"{correction_prompt}\n"
-                    "</kenny_tool_result>"
+            elif step_office_correction_needed:
+                next_hint = (
+                    "\nFix the <create_office> JSON error above. Reply ONLY with the corrected "
+                    "<create_office ...>{...}</create_office> block — no prose, no markdown fences, "
+                    "and no text after '}'."
                 )
-            elif tool_result.get("loop_blocked"):
-                result_blocks.append(
-                    f'<kenny_tool_result tool="{tool_name}">\n'
-                    f"{tool_result.get('error', '')}\n"
-                    "</kenny_tool_result>"
+            elif step_read_after_failed_edit and prefer_xml_file_write:
+                next_hint = (
+                    f"\nYou have now read `{step_read_after_failed_edit}`. Apply the fix immediately using "
+                    f'<edit_workspace_file path="{step_read_after_failed_edit}"><search>...</search><replace>...</replace></edit_workspace_file> '
+                    f"with exact lines copied verbatim from the file output above — do not just describe it."
+                )
+            elif step_succeeded_create_office and prefer_xml_file_write:
+                next_hint = (
+                    "\nThe native Office document was created and is now shown to the user as an inline card. "
+                    "Write ONLY a brief 1–2 sentence confirmation in the user's language (filename, format, contents). "
+                    "Do NOT paste the raw JSON specification back into chat."
+                )
+            elif step_succeeded_render_html and prefer_xml_file_write:
+                next_hint = (
+                    "\nThe image/PDF render succeeded and is now shown to the user as an inline preview card. "
+                    "Write ONLY a brief 1–2 sentence confirmation in the user's language (filename, format, dimensions). "
+                    "Do NOT paste the raw HTML/CSS source code in chat and do NOT claim you saved an `.html` file "
+                    "unless you called write_workspace_file."
+                )
+            elif step_succeeded_file_edit and prefer_xml_file_write:
+                next_hint = (
+                    "\nThe file edit succeeded. If all requested changes are now applied, write a clear, concise "
+                    "summary for the user in the same language they wrote in — do NOT re-apply an already-applied patch. "
+                    "Only emit another <edit_workspace_file> if another part of the file still needs to be updated."
+                )
+            elif prefer_xml_file_write:
+                next_hint = (
+                    "\nNow continue solving the user's request: to modify an existing file, prefer "
+                    '<edit_workspace_file path="..."><search>...</search><replace>...</replace></edit_workspace_file> '
+                    "using exact lines copied verbatim from read_workspace_file; "
+                    'to create a new file, use <write_workspace_file path="...">...</write_workspace_file>; '
+                    "otherwise invoke the next tool needed or write a clear, concise answer in the same language the user wrote in."
                 )
             else:
-                serialized_res = json.dumps(tool_result, ensure_ascii=False, indent=2)
-                if len(serialized_res) > 6000:
-                    serialized_res = serialized_res[:6000] + "\n... [truncated]"
-                result_blocks.append(
-                    f"<kenny_tool_result tool=\"{tool_name}\">\n"
-                    f"{serialized_res}\n"
-                    "</kenny_tool_result>"
+                next_hint = (
+                    "\nNow continue solving the user's request: either invoke the next tool needed "
+                    "(e.g. edit_workspace_file / write_workspace_file) or provide a clear, concise, human-readable "
+                    "answer in the same language the user wrote in (without raw JSON or XML tool tags)."
                 )
+            working_messages.append(
+                ChatMessage(
+                    role="user",
+                    content="\n".join(result_blocks) + next_hint,
+                )
+            )
+            if emitted_any_visible_text:
+                yield {"type": "delta", "text": "\n\n"}
 
-        if step_office_exhausted_errors:
-            fail_notice = (
-                f"⚠️ File was NOT created after {max_office_retries} retries: "
-                + "; ".join(step_office_exhausted_errors)
-            )
-            record_debug(
-                "agent",
-                fail_notice,
-                level="ERROR",
-                details={"mode": "agent", "errors": step_office_exhausted_errors},
-            )
-            yield {"type": "delta", "text": ("\n\n" if emitted_any_visible_text else "") + fail_notice}
-            if last_meta:
-                yield last_meta
-            yield {"type": "done"}
-            return
-
-        if step_loop_stop_reason:
-            stop_notice = f"⚠️ Stopped to prevent an infinite loop: {step_loop_stop_reason}."
-            yield {"type": "delta", "text": ("\n\n" if emitted_any_visible_text else "") + stop_notice}
-            if last_meta:
-                yield last_meta
-            yield {"type": "done"}
-            return
-
-        # Never inject "Called tool(s): name({...})" pseudo-syntax into assistant history,
-        # because models imitate that format in prose instead of emitting valid XML tool tags.
-        tool_names_ran = ", ".join(dict.fromkeys(tn for tn, _ in calls_to_run))
-        assistant_history = (
-            strip_tool_blocks(cleaned_turn_text, allowed_tools=allowed_tool_names)
-            or f"Executed workspace action ({tool_names_ran})."
-        )
-        working_messages.append(ChatMessage(role="assistant", content=assistant_history))
-        if step_loop_nudge_reason:
-            next_hint = (
-                f"\nLoop detected ({step_loop_nudge_reason}). Change your approach immediately "
-                "(try a different command, fix the root cause, or explain clearly to the user why you are blocked). "
-                "Repeating the same failing action again will stop execution."
-            )
-        elif step_office_correction_needed:
-            next_hint = (
-                "\nFix the <create_office> JSON error above. Reply ONLY with the corrected "
-                "<create_office ...>{...}</create_office> block — no prose, no markdown fences, "
-                "and no text after '}'."
-            )
-        elif step_read_after_failed_edit and prefer_xml_file_write:
-            next_hint = (
-                f"\nYou have now read `{step_read_after_failed_edit}`. Apply the fix immediately using "
-                f'<edit_workspace_file path="{step_read_after_failed_edit}"><search>...</search><replace>...</replace></edit_workspace_file> '
-                f"with exact lines copied verbatim from the file output above — do not just describe it."
-            )
-        elif step_succeeded_create_office and prefer_xml_file_write:
-            next_hint = (
-                "\nThe native Office document was created and is now shown to the user as an inline card. "
-                "Write ONLY a brief 1–2 sentence confirmation in the user's language (filename, format, contents). "
-                "Do NOT paste the raw JSON specification back into chat."
-            )
-        elif step_succeeded_render_html and prefer_xml_file_write:
-            next_hint = (
-                "\nThe image/PDF render succeeded and is now shown to the user as an inline preview card. "
-                "Write ONLY a brief 1–2 sentence confirmation in the user's language (filename, format, dimensions). "
-                "Do NOT paste the raw HTML/CSS source code in chat and do NOT claim you saved an `.html` file "
-                "unless you called write_workspace_file."
-            )
-        elif step_succeeded_file_edit and prefer_xml_file_write:
-            next_hint = (
-                "\nThe file edit succeeded. If all requested changes are now applied, write a clear, concise "
-                "summary for the user in the same language they wrote in — do NOT re-apply an already-applied patch. "
-                "Only emit another <edit_workspace_file> if another part of the file still needs to be updated."
-            )
-        elif prefer_xml_file_write:
-            next_hint = (
-                "\nNow continue solving the user's request: to modify an existing file, prefer "
-                '<edit_workspace_file path="..."><search>...</search><replace>...</replace></edit_workspace_file> '
-                "using exact lines copied verbatim from read_workspace_file; "
-                'to create a new file, use <write_workspace_file path="...">...</write_workspace_file>; '
-                "otherwise invoke the next tool needed or write a clear, concise answer in the same language the user wrote in."
-            )
-        else:
-            next_hint = (
-                "\nNow continue solving the user's request: either invoke the next tool needed "
-                "(e.g. edit_workspace_file / write_workspace_file) or provide a clear, concise, human-readable "
-                "answer in the same language the user wrote in (without raw JSON or XML tool tags)."
-            )
-        working_messages.append(
-            ChatMessage(
-                role="user",
-                content="\n".join(result_blocks) + next_hint,
-            )
-        )
-        if emitted_any_visible_text:
-            yield {"type": "delta", "text": "\n\n"}
-
-    yield {
-        "type": "delta",
-        "text": f"\n\n⚠️ Reached the high safety ceiling ({max_steps} steps) before finishing. Review the progress above or ask Kenny to continue.",
-    }
-    yield {"type": "done"}
+        yield {
+            "type": "delta",
+            "text": f"\n\n⚠️ Reached the high safety ceiling ({max_steps} steps) before finishing. Review the progress above or ask Kenny to continue.",
+        }
+        yield {"type": "done"}
+    finally:
+        if owns_run_session:
+            active_run_session.finalize()

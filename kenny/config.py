@@ -186,7 +186,7 @@ class KennySettings(BaseModel):
     debug_mode: bool = False
     # Local model inference & quantization settings
     local_quantization: str = "Q4_K_M"
-    local_temperature: float = 0.7
+    local_temperature: float = 0.25
     local_top_p: float = 0.9
     local_min_p: float = 0.05
     local_top_k: int = 40
@@ -328,6 +328,8 @@ def load_settings() -> KennySettings:
     settings.gemini_api_keys = normalize_gemini_api_keys(settings.gemini_api_keys)
     settings.chat_history_limit = _clamp_history_limit(settings.chat_history_limit, 12)
     settings.cloud_history_limit = _clamp_history_limit(settings.cloud_history_limit, DEFAULT_CLOUD_HISTORY_LIMIT)
+    if settings.local_top_p <= 0.04:
+        settings.local_top_p = 0.9
     settings.team_planners = normalize_role_chain(settings.team_planners, settings.dual_planner)
     settings.team_executors = normalize_role_chain(settings.team_executors, settings.dual_executor)
     settings.dual_planner = (
@@ -373,6 +375,8 @@ def save_settings(settings: KennySettings) -> KennySettings:
     settings.gemini_api_keys = normalize_gemini_api_keys(settings.gemini_api_keys)
     settings.chat_history_limit = _clamp_history_limit(settings.chat_history_limit, 12)
     settings.cloud_history_limit = _clamp_history_limit(settings.cloud_history_limit, DEFAULT_CLOUD_HISTORY_LIMIT)
+    if settings.local_top_p <= 0.04:
+        settings.local_top_p = 0.9
     settings.team_planners = normalize_role_chain(settings.team_planners, settings.dual_planner)
     settings.team_executors = normalize_role_chain(settings.team_executors, settings.dual_executor)
     settings.dual_planner = (

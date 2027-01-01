@@ -77,6 +77,7 @@ class ChatMessage(BaseModel):
     blocks: list[dict[str, Any]] = Field(default_factory=list)
     attachments: list[AttachmentRef] = Field(default_factory=list)
     apply_target_path: str | None = None
+    run_summary: dict[str, Any] | None = None
 
 
 class LocalSamplingParams(BaseModel):

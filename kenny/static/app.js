@@ -40,6 +40,172 @@ function normalizeFavoriteModelsMap(raw) {
   return out;
 }
 
+const MODEL_FAMILY_LOGOS = [
+  { pattern: /deepseek/i, icon: "/icons/models/DeepSeek.png", label: "DeepSeek" },
+  { pattern: /gemini/i, icon: "/icons/models/Gemini.png", label: "Gemini" },
+  { pattern: /gemma/i, icon: "/icons/models/gemma.png", label: "Gemma" },
+  { pattern: /\b(gpt|openai|chatgpt|o1-|o3-|o4-)/i, icon: "/icons/models/GPT.png", label: "GPT" },
+  { pattern: /granite|\bibm\b/i, icon: "/icons/models/granite.png", label: "Granite" },
+  { pattern: /llama|meta-llama/i, icon: "/icons/models/llama.png", label: "Llama" },
+  { pattern: /mistral|mixtral|codestral|devstral|magistral|pixtral/i, icon: "/icons/models/Mistral.png", label: "Mistral" },
+  { pattern: /qwen|qween|\bqwq\b/i, icon: "/icons/models/Qween.png", label: "Qwen" },
+];
+
+function getModelLogoInfo(modelId, modelName = "") {
+  const hay = `${modelId || ""} ${modelName || ""}`.toLowerCase();
+  for (const entry of MODEL_FAMILY_LOGOS) {
+    if (entry.pattern.test(hay)) return entry;
+  }
+  return null;
+}
+
+function updateSelectSuffixLogo(selectEl, logoEl) {
+  if (!selectEl || !logoEl) return;
+  const wrap = selectEl.closest(".model-select-wrap");
+  const opt = selectEl.options && selectEl.selectedIndex >= 0 ? selectEl.options[selectEl.selectedIndex] : null;
+  const info = getModelLogoInfo(selectEl.value, opt ? opt.textContent : "");
+  if (info) {
+    logoEl.src = info.icon;
+    logoEl.alt = info.label;
+    logoEl.title = info.label;
+    logoEl.classList.remove("hidden");
+    if (wrap) wrap.classList.add("has-logo");
+  } else {
+    logoEl.removeAttribute("src");
+    logoEl.alt = "";
+    logoEl.title = "";
+    logoEl.classList.add("hidden");
+    if (wrap) wrap.classList.remove("has-logo");
+  }
+}
+
+function refreshAllModelSuffixLogos() {
+  updateSelectSuffixLogo($("modelSelect"), $("modelSelectLogo"));
+  updateSelectSuffixLogo($("dualPlannerModel"), $("dualPlannerModelLogo"));
+  updateSelectSuffixLogo($("dualExecutorModel"), $("dualExecutorModelLogo"));
+  updateSelectSuffixLogo($("switchAddModel"), $("switchAddModelLogo"));
+}
+
+let _openModelDropdownClose = null;
+
+function closeOpenModelDropdown() {
+  if (typeof _openModelDropdownClose === "function") {
+    const fn = _openModelDropdownClose;
+    _openModelDropdownClose = null;
+    fn();
+  }
+}
+
+function enhanceModelSelect(selectEl) {
+  if (!selectEl || selectEl.dataset.logoDropdownBound === "1") return;
+  const wrap = selectEl.closest(".model-select-wrap");
+  if (!wrap) return;
+  selectEl.dataset.logoDropdownBound = "1";
+
+  const openMenu = () => {
+    if (selectEl.disabled) return;
+    const existing = wrap.querySelector(".model-select-menu");
+    if (existing) {
+      closeOpenModelDropdown();
+      return;
+    }
+    closeOpenModelDropdown();
+
+    const menu = document.createElement("div");
+    menu.className = "model-select-menu";
+    menu.setAttribute("role", "listbox");
+
+    const addOptionItem = (opt) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "model-select-option" + (opt.value === selectEl.value ? " is-selected" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(opt.value === selectEl.value));
+      btn.title = opt.textContent || opt.value;
+
+      const info = getModelLogoInfo(opt.value, opt.textContent);
+      if (info) {
+        const img = document.createElement("img");
+        img.className = "model-select-option-logo";
+        img.src = info.icon;
+        img.alt = "";
+        img.setAttribute("aria-hidden", "true");
+        btn.appendChild(img);
+      } else {
+        const spacer = document.createElement("span");
+        spacer.className = "model-select-option-spacer";
+        btn.appendChild(spacer);
+      }
+
+      const span = document.createElement("span");
+      span.className = "model-select-option-text";
+      span.textContent = opt.textContent || opt.value;
+      btn.appendChild(span);
+
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectEl.value = opt.value;
+        closeOpenModelDropdown();
+        selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      menu.appendChild(btn);
+      return btn;
+    };
+
+    let selectedBtn = null;
+    for (const child of Array.from(selectEl.children)) {
+      if (child.tagName === "OPTGROUP") {
+        const lbl = document.createElement("div");
+        lbl.className = "model-select-group-label";
+        lbl.textContent = child.label || "";
+        menu.appendChild(lbl);
+        for (const opt of Array.from(child.children)) {
+          if (opt.tagName === "OPTION") {
+            const b = addOptionItem(opt);
+            if (opt.value === selectEl.value) selectedBtn = b;
+          }
+        }
+      } else if (child.tagName === "OPTION") {
+        const b = addOptionItem(child);
+        if (child.value === selectEl.value) selectedBtn = b;
+      }
+    }
+
+    wrap.appendChild(menu);
+    if (selectedBtn && typeof selectedBtn.scrollIntoView === "function") {
+      selectedBtn.scrollIntoView({ block: "nearest" });
+    }
+
+    const onDocMouseDown = (ev) => {
+      if (!wrap.contains(ev.target)) closeOpenModelDropdown();
+    };
+    const onDocKeyDown = (ev) => {
+      if (ev.key === "Escape") closeOpenModelDropdown();
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    document.addEventListener("keydown", onDocKeyDown);
+    _openModelDropdownClose = () => {
+      menu.remove();
+      document.removeEventListener("mousedown", onDocMouseDown);
+      document.removeEventListener("keydown", onDocKeyDown);
+    };
+  };
+
+  selectEl.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0 || selectEl.disabled) return;
+    ev.preventDefault();
+    selectEl.focus();
+    openMenu();
+  });
+  selectEl.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " " || ev.key === "ArrowDown") {
+      ev.preventDefault();
+      openMenu();
+    }
+  });
+}
+
 function getLocalModelQuantFromId(modelId) {
   const raw = String(modelId || "");
   const idx = raw.indexOf(":");
@@ -68,12 +234,13 @@ const state = {
   lastTerminalEntry: null,
   localQuantization: "Q4_K_M",
   localTemperature: (() => {
-    const v = parseFloat(localStorage.getItem("kenny_local_temperature") || "0.7");
-    return Number.isFinite(v) ? Math.max(0, Math.min(2, v)) : 0.7;
+    const v = parseFloat(localStorage.getItem("kenny_local_temperature") || "0.25");
+    return Number.isFinite(v) ? Math.max(0, Math.min(2, v)) : 0.25;
   })(),
   localTopP: (() => {
     const v = parseFloat(localStorage.getItem("kenny_local_top_p") || "0.9");
-    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.9;
+    if (!Number.isFinite(v) || v <= 0.04) return 0.9;
+    return Math.max(0, Math.min(1, v));
   })(),
   localMinP: (() => {
     const v = parseFloat(localStorage.getItem("kenny_local_min_p") || "0.05");
@@ -794,6 +961,447 @@ async function saveOpenProjectFile() {
   }
 }
 
+/* ---------- Inline Run Changes Footer Bar & Diff Review Modal ---------- */
+let _activeDiffRunData = null;
+let _activeDiffFilter = "all";
+let _activeDiffToastTimer = null;
+
+function _diffIconSvg() {
+  return `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M9.5 2H4.2A1.2 1.2 0 0 0 3 3.2v9.6A1.2 1.2 0 0 0 4.2 14h7.6a1.2 1.2 0 0 0 1.2-1.2V5.5L9.5 2z"></path>
+    <path d="M9.5 2v3.5H13"></path>
+    <path d="M6 8.5h4"></path>
+    <path d="M8 6.5v4"></path>
+    <path d="M6 12h4"></path>
+  </svg>`;
+}
+
+function formatChangedFilesLabel(count) {
+  const n = Number(count) || 0;
+  return n === 1 ? t("changedOneFile") : t("changedNFiles").replace("{count}", String(n));
+}
+
+function formatFilesCountShort(count) {
+  const n = Number(count) || 0;
+  return n === 1 ? t("diffOneFileShort") : t("diffNFilesShort").replace("{count}", String(n));
+}
+
+function attachRunChangesBar(msgEl, runSummary) {
+  if (!msgEl || !runSummary || !(Number(runSummary.files_count) > 0)) return;
+  const existing = msgEl.querySelector(".run-changes-bar");
+  if (existing) existing.remove();
+
+  const runId = String(runSummary.run_key || runSummary.run_id || "").trim();
+  if (!runId) return;
+
+  const isReverted = Boolean(runSummary.reverted);
+  const adds = Number(runSummary.additions) || 0;
+  const dels = Number(runSummary.deletions) || 0;
+
+  const bar = document.createElement("div");
+  bar.className = "run-changes-bar" + (isReverted ? " is-reverted" : "");
+  bar.dataset.runId = String(runSummary.run_id || "");
+  bar.dataset.runKey = String(runSummary.run_key || "");
+  bar.setAttribute("role", "button");
+  bar.setAttribute("tabindex", "0");
+
+  bar.innerHTML = `
+    <div class="run-changes-left">
+      <span class="run-changes-label">${escapeHtml(formatChangedFilesLabel(runSummary.files_count))}</span>
+      <span class="diff-stat-add">+${adds}</span>
+      <span class="diff-stat-del">-${dels}</span>
+      ${isReverted ? `<span class="run-reverted-badge">${escapeHtml(t("diffRevertedBadge"))}</span>` : ""}
+      <span class="run-changes-chevron" aria-hidden="true">›</span>
+    </div>
+    <button type="button" class="run-review-btn">
+      ${_diffIconSvg()}
+      <span>${escapeHtml(t("diffReviewBtn"))}</span>
+    </button>
+  `;
+
+  const openFn = (ev) => {
+    ev.stopPropagation();
+    openDiffReviewModal(runId);
+  };
+  bar.addEventListener("click", openFn);
+  bar.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      openDiffReviewModal(runId);
+    }
+  });
+  const reviewBtn = bar.querySelector(".run-review-btn");
+  if (reviewBtn) reviewBtn.addEventListener("click", openFn);
+
+  msgEl.appendChild(bar);
+}
+
+function showDiffReviewToast(message, isError = false) {
+  const el = $("diffReviewToast");
+  if (!el) return;
+  clearTimeout(_activeDiffToastTimer);
+  el.textContent = message;
+  el.classList.toggle("is-error", Boolean(isError));
+  el.classList.remove("hidden");
+  _activeDiffToastTimer = setTimeout(() => {
+    el.classList.add("hidden");
+    el.textContent = "";
+    el.classList.remove("is-error");
+  }, 5000);
+}
+
+function closeDiffReviewModal() {
+  const modal = $("diffReviewModal");
+  if (modal) modal.classList.add("hidden");
+  const toast = $("diffReviewToast");
+  if (toast) {
+    toast.classList.add("hidden");
+    toast.textContent = "";
+  }
+}
+
+function updateDiffFilterTabs(data) {
+  const bar = $("diffReviewFilterBar");
+  if (!bar) return;
+  const counts = {
+    all: data ? Number(data.files_count) || 0 : 0,
+    created: data ? Number(data.created_count) || 0 : 0,
+    changed: data ? Number(data.changed_count) || 0 : 0,
+    deleted: data ? Number(data.deleted_count) || 0 : 0,
+  };
+  const labels = {
+    all: t("diffFilterAll"),
+    created: t("diffFilterCreated"),
+    changed: t("diffFilterChanged"),
+    deleted: t("diffFilterDeleted"),
+  };
+  bar.querySelectorAll(".diff-filter-tab").forEach((tab) => {
+    const f = tab.dataset.filter || "all";
+    tab.textContent = `${labels[f] || f} (${counts[f] ?? 0})`;
+    tab.classList.toggle("is-active", f === _activeDiffFilter);
+  });
+}
+
+function renderDiffLineRow(line) {
+  const cls =
+    line.type === "add"
+      ? "diff-row-add"
+      : line.type === "del"
+      ? "diff-row-del"
+      : "diff-row-ctx";
+  const sigil = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+  const oldNo = line.old_no != null ? String(line.old_no) : "";
+  const newNo = line.new_no != null ? String(line.new_no) : "";
+  return `<tr class="${cls}">
+    <td class="diff-line-num">${escapeHtml(oldNo)}</td>
+    <td class="diff-line-num">${escapeHtml(newNo)}</td>
+    <td class="diff-line-sigil">${sigil}</td>
+    <td class="diff-line-code">${escapeHtml(String(line.text ?? ""))}</td>
+  </tr>`;
+}
+
+function renderDiffReviewBody() {
+  const body = $("diffReviewBody");
+  if (!body || !_activeDiffRunData) return;
+  const data = _activeDiffRunData;
+  updateDiffFilterTabs(data);
+
+  const allFiles = Array.isArray(data.files) ? data.files : [];
+  const files =
+    _activeDiffFilter === "all"
+      ? allFiles
+      : allFiles.filter((f) => f.status === _activeDiffFilter);
+
+  if (!files.length) {
+    body.innerHTML = `<div class="diff-empty-note">${escapeHtml(t("diffEmptyFilter"))}</div>`;
+    return;
+  }
+
+  const statusLabels = {
+    created: t("diffStatusCreated"),
+    changed: t("diffStatusChanged"),
+    deleted: t("diffStatusDeleted"),
+  };
+
+  body.innerHTML = "";
+  for (const file of files) {
+    const card = document.createElement("div");
+    card.className = "diff-file-card";
+
+    const header = document.createElement("div");
+    header.className = "diff-file-header";
+    const statusCls = `is-${escapeHtml(file.status || "changed")}`;
+    const statusLbl = statusLabels[file.status] || file.status;
+    const folderHtml = file.folder
+      ? `<span class="diff-file-folder" title="${escapeHtml(file.path)}">${escapeHtml(file.folder)}/</span>`
+      : "";
+    header.innerHTML = `
+      <div class="diff-file-title">
+        <span class="diff-file-chevron" aria-hidden="true">▾</span>
+        <span class="diff-file-name">${escapeHtml(file.filename || file.path)}</span>
+        ${folderHtml}
+      </div>
+      <div class="diff-file-meta">
+        <span class="diff-status-pill ${statusCls}">${escapeHtml(statusLbl)}</span>
+        <span class="diff-stat-add">+${Number(file.additions) || 0}</span>
+        <span class="diff-stat-del">-${Number(file.deletions) || 0}</span>
+      </div>
+    `;
+    header.addEventListener("click", () => {
+      card.classList.toggle("is-collapsed");
+    });
+
+    const fBody = document.createElement("div");
+    fBody.className = "diff-file-body";
+
+    const blocks = Array.isArray(file.blocks) ? file.blocks : [];
+    if (file.is_binary) {
+      fBody.innerHTML = `<div class="diff-file-notice">${escapeHtml(t("diffBinaryNotice"))}</div>`;
+    } else if (!blocks.length) {
+      const note = file.note
+        ? (data.reverted ? t("diffRevertedNotice") : String(file.note))
+        : (data.reverted ? t("diffRevertedNotice") : "");
+      fBody.innerHTML = `<div class="diff-file-notice">${escapeHtml(note || t("diffEmptyFilter"))}</div>`;
+    } else {
+      const table = document.createElement("table");
+      table.className = "diff-table";
+      const tbody = document.createElement("tbody");
+
+      for (const blk of blocks) {
+        if (blk.type === "gap") {
+          const gapLines = Array.isArray(blk.lines) ? blk.lines : [];
+          const gapTr = document.createElement("tr");
+          gapTr.className = "diff-gap-row";
+          const gapTd = document.createElement("td");
+          gapTd.colSpan = 4;
+          const gapBtn = document.createElement("button");
+          gapBtn.type = "button";
+          gapBtn.className = "diff-gap-btn";
+          gapBtn.textContent = t("diffMoreLines").replace("{count}", String(blk.count || gapLines.length));
+          gapBtn.addEventListener("click", () => {
+            const frag = document.createElement("tbody");
+            frag.innerHTML = gapLines.map(renderDiffLineRow).join("");
+            const rows = Array.from(frag.children);
+            for (const r of rows) {
+              tbody.insertBefore(r, gapTr);
+            }
+            gapTr.remove();
+          });
+          gapTd.appendChild(gapBtn);
+          gapTr.appendChild(gapTd);
+          tbody.appendChild(gapTr);
+        } else if (blk.type === "hunk" && Array.isArray(blk.lines)) {
+          const tmp = document.createElement("tbody");
+          tmp.innerHTML = blk.lines.map(renderDiffLineRow).join("");
+          for (const r of Array.from(tmp.children)) {
+            tbody.appendChild(r);
+          }
+        }
+      }
+      table.appendChild(tbody);
+      fBody.appendChild(table);
+    }
+
+    card.appendChild(header);
+    card.appendChild(fBody);
+    body.appendChild(card);
+  }
+}
+
+function updateDiffReviewHeader(data) {
+  const titleEl = $("diffReviewTitle");
+  const metaEl = $("diffReviewSummaryMeta");
+  const revertBtn = $("diffReviewRevertBtn");
+  if (titleEl) {
+    titleEl.textContent = t("diffModalTitle").replace(
+      "{files}",
+      formatFilesCountShort(data.files_count)
+    );
+  }
+  if (metaEl) {
+    metaEl.innerHTML = `
+      <span class="diff-stat-add">+${Number(data.additions) || 0}</span>
+      <span class="diff-stat-del">-${Number(data.deletions) || 0}</span>
+      ${data.reverted ? `<span class="run-reverted-badge">${escapeHtml(t("diffRevertedBadge"))}</span>` : ""}
+    `;
+  }
+  if (revertBtn) {
+    if (data.reverted) {
+      revertBtn.disabled = true;
+      revertBtn.textContent = t("diffRevertedBadge");
+    } else {
+      revertBtn.disabled = false;
+      revertBtn.textContent = t("diffRevertChangesBtn");
+    }
+  }
+}
+
+async function openDiffReviewModal(runIdOrKey) {
+  const modal = $("diffReviewModal");
+  const body = $("diffReviewBody");
+  const revertBtn = $("diffReviewRevertBtn");
+  if (!modal || !body) return;
+
+  _activeDiffFilter = "all";
+  _activeDiffRunData = null;
+  modal.classList.remove("hidden");
+  body.innerHTML = `<div class="diff-empty-note">${escapeHtml(t("diffLoading"))}</div>`;
+  if (revertBtn) {
+    revertBtn.disabled = true;
+    revertBtn.textContent = t("diffRevertChangesBtn");
+  }
+  updateDiffFilterTabs(null);
+
+  const pidQuery = state.activeProject
+    ? `?project_id=${encodeURIComponent(state.activeProject.id)}`
+    : "";
+  try {
+    const res = await fetch(`/api/runs/${encodeURIComponent(runIdOrKey)}/diff${pidQuery}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+    }
+    _activeDiffRunData = data;
+    updateDiffReviewHeader(data);
+    renderDiffReviewBody();
+  } catch (err) {
+    reportError("diff-review-load", err);
+    body.innerHTML = `<div class="diff-empty-note">${escapeHtml(
+      t("diffLoadError").replace("{error}", err.message || String(err))
+    )}</div>`;
+  }
+}
+
+function syncMessageRunRevertedState(runId, runKey) {
+  for (const m of state.messages) {
+    if (!m.run_summary) continue;
+    if (
+      (runKey && m.run_summary.run_key === runKey) ||
+      (runId && m.run_summary.run_id === runId)
+    ) {
+      m.run_summary.reverted = true;
+    }
+  }
+  document.querySelectorAll(".run-changes-bar").forEach((bar) => {
+    const matches =
+      (runKey && bar.dataset.runKey === runKey) ||
+      (runId && bar.dataset.runId === runId);
+    if (!matches) return;
+    bar.classList.add("is-reverted");
+    const left = bar.querySelector(".run-changes-left");
+    if (left && !left.querySelector(".run-reverted-badge")) {
+      const chev = left.querySelector(".run-changes-chevron");
+      const badge = document.createElement("span");
+      badge.className = "run-reverted-badge";
+      badge.textContent = t("diffRevertedBadge");
+      if (chev) left.insertBefore(badge, chev);
+      else left.appendChild(badge);
+    }
+  });
+}
+
+async function revertActiveDiffRun() {
+  if (!_activeDiffRunData || _activeDiffRunData.reverted) return;
+  const data = _activeDiffRunData;
+  const allFiles = Array.isArray(data.files) ? data.files : [];
+  const created = allFiles.filter((f) => f.status === "created").map((f) => f.path);
+  const changed = allFiles.filter((f) => f.status === "changed").map((f) => f.path);
+  const deleted = allFiles.filter((f) => f.status === "deleted").map((f) => f.path);
+  const total = created.length + changed.length + deleted.length;
+  const fmtList = (items) => {
+    const shown = items.slice(0, 5).join(", ");
+    return items.length > 5 ? `${shown} (+${items.length - 5})` : shown;
+  };
+  const promptParts = [t("diffRevertConfirm").replace("{count}", String(total))];
+  if (created.length) {
+    promptParts.push(
+      t("revertCreatedLine")
+        .replace("{count}", String(created.length))
+        .replace("{files}", fmtList(created))
+    );
+  }
+  if (changed.length) {
+    promptParts.push(
+      t("revertModifiedLine")
+        .replace("{count}", String(changed.length))
+        .replace("{files}", fmtList(changed))
+    );
+  }
+  if (deleted.length) {
+    promptParts.push(
+      t("revertDeletedLine")
+        .replace("{count}", String(deleted.length))
+        .replace("{files}", fmtList(deleted))
+    );
+  }
+  if (!confirm(promptParts.join("\n"))) return;
+
+  const revertBtn = $("diffReviewRevertBtn");
+  if (revertBtn) {
+    revertBtn.disabled = true;
+    revertBtn.textContent = t("diffRevertingBtn");
+  }
+
+  const runTarget = data.run_key || data.run_id;
+  const pidQuery = state.activeProject
+    ? `?project_id=${encodeURIComponent(state.activeProject.id)}`
+    : "";
+  try {
+    const res = await fetch(`/api/runs/${encodeURIComponent(runTarget)}/revert${pidQuery}`, {
+      method: "POST",
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.detail || body.error || `HTTP ${res.status}`);
+    }
+
+    const deletedCreated = Array.isArray(body.deleted_created) ? body.deleted_created : [];
+    const restoredChanged = Array.isArray(body.restored_changed) ? body.restored_changed : [];
+    const restoredDeleted = Array.isArray(body.restored_deleted) ? body.restored_deleted : [];
+    const skippedMissing = Array.isArray(body.skipped_missing) ? body.skipped_missing : [];
+
+    _activeDiffRunData.reverted = true;
+    _activeDiffRunData.status = "reverted";
+    syncMessageRunRevertedState(String(body.run_id || data.run_id || ""), String(body.run_key || data.run_key || ""));
+    updateDiffReviewHeader(_activeDiffRunData);
+    await loadExplorer(state.explorerRelPath);
+
+    if (state.openFilePath) {
+      if (deletedCreated.includes(state.openFilePath)) {
+        state.openFilePath = null;
+        $("editorTextarea").classList.add("hidden");
+        $("editorEmptyState").classList.remove("hidden");
+        $("editorFilePath").textContent = "—";
+      } else if (
+        restoredChanged.includes(state.openFilePath) ||
+        restoredDeleted.includes(state.openFilePath)
+      ) {
+        await openProjectFile(state.openFilePath);
+      }
+    }
+
+    const detailParts = [];
+    if (deletedCreated.length) detailParts.push(`-${deletedCreated.length}`);
+    if (restoredChanged.length) detailParts.push(`~${restoredChanged.length}`);
+    if (restoredDeleted.length) detailParts.push(`+${restoredDeleted.length}`);
+    let detail = detailParts.join(" ") || "0";
+    if (skippedMissing.length) {
+      detail += t("revertSkippedNote").replace("{count}", String(skippedMissing.length));
+    }
+    showDiffReviewToast(t("revertSuccessMsg").replace("{detail}", detail), false);
+  } catch (err) {
+    reportError("diff-revert-run", err);
+    showDiffReviewToast(
+      t("revertFailedMsg").replace("{error}", err.message || String(err)),
+      true
+    );
+    if (revertBtn) {
+      revertBtn.disabled = false;
+      revertBtn.textContent = t("diffRevertChangesBtn");
+    }
+  }
+}
+
 /* ---------- Providers & Models ---------- */
 function isProviderConfigured(providerId) {
   if (!providerId) return false;
@@ -1014,6 +1622,8 @@ function renderModelOptions(filterText = "", preserveSelection = null) {
     select.value = prevValue;
   }
   updateFavoriteButton();
+  updateSelectSuffixLogo($("modelSelect"), $("modelSelectLogo"));
+  syncGlobalThinkingUI();
 }
 
 /* ---------- Sessions ---------- */
@@ -1372,6 +1982,9 @@ function renderChatMessages() {
       th.className = "thinking-box";
       th.innerHTML = `<summary><span>${escapeHtml(t("thinkingLabel"))}</span></summary><pre>${escapeHtml(m.thinking)}</pre>`;
       toolBox.prepend(th);
+    }
+    if (m.role === "assistant" && m.run_summary && Number(m.run_summary.files_count) > 0) {
+      attachRunChangesBar(el, m.run_summary);
     }
   }
   scrollChatToBottomIfSticky(box, true);
@@ -2301,6 +2914,7 @@ async function handleSendChat() {
 
   let fullText = "";
   let applyTargetPath = null;
+  let runSummary = null;
   let receivedTruncated = false;
   let receivedError = false;
   let receivedDone = false;
@@ -2463,6 +3077,9 @@ async function handleSendChat() {
         if (ev.type === "tool_result") {
           loadExplorer(state.explorerRelPath).catch((err) => reportError("explorer-refresh", err));
         }
+      } else if (ev.type === "run_summary" && ev.run_summary && Number(ev.run_summary.files_count) > 0) {
+        runSummary = ev.run_summary;
+        attachRunChangesBar(assistantEl, runSummary);
       } else if (ev.type === "meta" && ev.interaction_id) {
         state.previousInteractionId = ev.interaction_id;
       } else if (ev.type === "truncated") {
@@ -2532,8 +3149,12 @@ async function handleSendChat() {
         tool_events: collectedTools,
         blocks: timeline.serialize(),
         apply_target_path: applyTargetPath,
+        run_summary: runSummary,
       };
       state.messages.push(savedAssistantMsg);
+      if (runSummary && Number(runSummary.files_count) > 0) {
+        attachRunChangesBar(assistantEl, runSummary);
+      }
       if (receivedTruncated) {
         appendContinueButton(assistantEl, savedAssistantMsg, provider, model);
       }
@@ -2803,9 +3424,19 @@ async function loadLocalModels() {
       (m.available_quantizations || [])[0];
     const isVariantDownloaded = variant ? variant.downloaded : m.downloaded;
 
-    const dl = m.download || {};
+    const dl =
+      (variant && variant.download) ||
+      (m.download && m.download.quantization === selectedQuant ? m.download : {});
     const isDownloading = dl.status === "downloading" || dl.status === "verifying";
-    if (isDownloading) anyActive = true;
+    const anyQuantDownloading = (m.available_quantizations || []).some(
+      (v) => v.download && (v.download.status === "downloading" || v.download.status === "verifying")
+    );
+    if (isDownloading || anyQuantDownloading) anyActive = true;
+    const progressPercent = isVariantDownloaded
+      ? 100
+      : isDownloading
+      ? Math.max(0, Math.min(100, Number(dl.percent) || 0))
+      : 0;
 
     const quantOptions = (m.available_quantizations || [])
       .map(
@@ -2850,12 +3481,23 @@ async function loadLocalModels() {
 
     const card = document.createElement("div");
     card.className = "card model-card";
+    const localLogoInfo = getModelLogoInfo(m.id, m.display_name);
+    const localLogoHtml = localLogoInfo
+      ? `<img class="model-card-logo" src="${escapeHtml(localLogoInfo.icon)}" alt="${escapeHtml(localLogoInfo.label)}" title="${escapeHtml(localLogoInfo.label)}" />`
+      : "";
+    const modelTagsHtml = (Array.isArray(m.tags) ? m.tags : [])
+      .map((tag) => {
+        const nameKey = `tag${tag.name}`;
+        const descKey = `tag${tag.name}Desc`;
+        const tagLabel = t(nameKey) !== nameKey ? t(nameKey) : tag.name;
+        const tagDesc = t(descKey) !== descKey ? t(descKey) : tag.description;
+        return `<span class="badge model-cap-tag" style="--tag-color:${escapeHtml(tag.color)}" tabindex="0" aria-label="${escapeHtml(tagLabel)}: ${escapeHtml(tagDesc)}">${escapeHtml(tagLabel)}<span class="model-cap-tooltip" role="tooltip">${escapeHtml(tagDesc)}</span></span>`;
+      })
+      .join("");
     card.innerHTML = `
-      <h3>${escapeHtml(m.display_name)}</h3>
+      <h3 class="model-card-title-row">${localLogoHtml}<span>${escapeHtml(m.display_name)}</span></h3>
       <div class="model-tags">
-        <span class="badge">${escapeHtml(m.parameters)}</span>
-        <span class="badge">${escapeHtml(selectedQuant)}</span>
-        <span class="badge">${formatBytes(variant ? variant.expected_bytes : m.expected_bytes)}</span>
+        ${modelTagsHtml}
       </div>
       <p class="muted" style="font-size:12px;">${escapeHtml(m.description)}</p>
       ${variantsHtml}
@@ -2869,9 +3511,9 @@ async function loadLocalModels() {
         <code>${escapeHtml(variant ? variant.filename : m.filename)}</code>
       </div>
       <div class="progress-track">
-        <div class="progress-fill" style="width:${isVariantDownloaded ? 100 : dl.percent || 0}%"></div>
+        <div class="progress-fill" style="width:${progressPercent}%"></div>
       </div>
-      <div style="font-size:11.5px;margin-bottom:10px;color:${isVariantDownloaded ? "#86efac" : "var(--muted)"}">
+      <div style="font-size:11.5px;margin-bottom:10px;color:${isVariantDownloaded ? "#86efac" : dl.status === "error" ? "var(--danger-text)" : "var(--muted)"}">
         ${escapeHtml(statusText)}
       </div>
       <div class="row-actions">
@@ -2910,6 +3552,8 @@ async function loadLocalModels() {
     btn.addEventListener("click", async () => {
       await fetch(`/api/local-models/${encodeURIComponent(btn.dataset.id)}/cancel`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ quantization: btn.dataset.quant }),
       });
       loadLocalModels();
     });
@@ -3181,8 +3825,9 @@ async function loadSettings() {
   renderDebugLogs();
 
   state.localQuantization = s.local_quantization || "Q4_K_M";
-  state.localTemperature = s.local_temperature ?? 0.7;
-  state.localTopP = s.local_top_p ?? 0.9;
+  state.localTemperature = s.local_temperature ?? 0.25;
+  const rawTopP = s.local_top_p ?? 0.9;
+  state.localTopP = Number(rawTopP) <= 0.04 ? 0.9 : rawTopP;
   state.localMinP = s.local_min_p ?? 0.05;
   state.localTopK = s.local_top_k ?? 40;
   localStorage.setItem("kenny_local_temperature", String(state.localTemperature));
@@ -3369,9 +4014,11 @@ async function populateModelSelectForPicker(provider, selectEl, preferredModel =
       selectEl.prepend(kept);
     }
     if (preferredModel) selectEl.value = preferredModel;
+    refreshAllModelSuffixLogos();
   } catch (err) {
     selectEl.innerHTML = `<option value="${escapeHtml(preferredModel || "")}">${escapeHtml(preferredModel || "Error")}</option>`;
     pushDebugEntry("WARNING", "picker-models", `${provider}: ${err.message}`);
+    refreshAllModelSuffixLogos();
   }
 }
 
@@ -3526,12 +4173,35 @@ async function saveSwitchChainSettings() {
   if ($("providerSelect").value === "switch_models") await loadModelsForProvider("switch_models");
 }
 
+function selectedModelSupportsReasoning() {
+  const select = $("modelSelect");
+  const modelId = select ? String(select.value || "").trim() : "";
+  if (!modelId) return true;
+  if (state.provider === "dual" || state.provider === "switch_models") return true;
+  const found = (state.models || []).find((m) => m.id === modelId);
+  if (found && found.metadata && typeof found.metadata.supports_reasoning === "boolean") {
+    return found.metadata.supports_reasoning;
+  }
+  const low = modelId.toLowerCase();
+  if (/(qwen3|deepseek-r1|deepseek-v3\.2|thinking|reason|\bo1\b|\bo3\b|\bo4\b|gemini-2\.5|gemini-3|gemma-4)/i.test(low)) {
+    return true;
+  }
+  if (state.provider === "local") return false;
+  return true;
+}
+
 function syncGlobalThinkingUI() {
+  const pill = $("globalThinkingControl");
   const chk = $("globalThinkingToggle");
   const badge = $("globalThinkingState");
-  const on = Boolean(state.thinkingEnabled);
-  if (chk) chk.checked = on;
+  const supported = selectedModelSupportsReasoning();
+  if (pill) pill.classList.toggle("hidden", !supported);
+  if (chk) {
+    chk.disabled = !supported;
+    chk.checked = supported && Boolean(state.thinkingEnabled);
+  }
   if (badge) {
+    const on = supported && Boolean(state.thinkingEnabled);
     badge.textContent = on ? t("thinkingOn") : t("thinkingOff");
     badge.classList.toggle("is-on", on);
   }
@@ -3824,7 +4494,13 @@ function bindEvents() {
   $("modelSelect").addEventListener("change", () => {
     updateVisionWarning();
     updateFavoriteButton();
+    updateSelectSuffixLogo($("modelSelect"), $("modelSelectLogo"));
+    syncGlobalThinkingUI();
   });
+  enhanceModelSelect($("modelSelect"));
+  enhanceModelSelect($("dualPlannerModel"));
+  enhanceModelSelect($("dualExecutorModel"));
+  enhanceModelSelect($("switchAddModel"));
   $("favoriteModelBtn").addEventListener("click", () => {
     toggleCurrentModelFavorite();
   });
@@ -4206,14 +4882,29 @@ function bindEvents() {
       populateModelSelectForPicker(e.target.value, $("dualPlannerModel"), "");
     });
   }
+  if ($("dualPlannerModel")) {
+    $("dualPlannerModel").addEventListener("change", () => {
+      updateSelectSuffixLogo($("dualPlannerModel"), $("dualPlannerModelLogo"));
+    });
+  }
   if ($("dualExecutorProvider")) {
     $("dualExecutorProvider").addEventListener("change", (e) => {
       populateModelSelectForPicker(e.target.value, $("dualExecutorModel"), "");
     });
   }
+  if ($("dualExecutorModel")) {
+    $("dualExecutorModel").addEventListener("change", () => {
+      updateSelectSuffixLogo($("dualExecutorModel"), $("dualExecutorModelLogo"));
+    });
+  }
   if ($("switchAddProvider")) {
     $("switchAddProvider").addEventListener("change", (e) => {
       populateModelSelectForPicker(e.target.value, $("switchAddModel"), "");
+    });
+  }
+  if ($("switchAddModel")) {
+    $("switchAddModel").addEventListener("change", () => {
+      updateSelectSuffixLogo($("switchAddModel"), $("switchAddModelLogo"));
     });
   }
   if ($("switchAddBtn")) {
@@ -4993,8 +5684,23 @@ async function saveTerminalSecuritySettings(opts = {}) {
   }
 }
 
+async function loadAppVersion() {
+  const el = $("settingsVersionFooter");
+  if (!el) return;
+  try {
+    const res = await fetch("/api/health");
+    if (!res.ok) return;
+    const data = await res.json();
+    const ver = String(data.version || "").trim().replace(/^v/i, "");
+    if (ver) el.textContent = `v${ver}`;
+  } catch (err) {
+    reportError("app-version", err);
+  }
+}
+
 async function boot() {
   bindEvents();
+  loadAppVersion();
   initTerminalResize();
   if ($("turboModeIndicator")) $("turboModeIndicator").addEventListener("click", () => switchView("settings"));
   if ($("terminalBlacklistInput")) {
@@ -5057,8 +5763,26 @@ async function boot() {
     });
   }
 
+  // Diff Review modal listeners (X, backdrop, filter tabs, Revert Changes, Esc)
+  if ($("closeDiffReviewBtn")) $("closeDiffReviewBtn").addEventListener("click", closeDiffReviewModal);
+  if ($("diffReviewRevertBtn")) $("diffReviewRevertBtn").addEventListener("click", revertActiveDiffRun);
+  if ($("diffReviewModal")) {
+    $("diffReviewModal").addEventListener("click", (ev) => {
+      if (ev.target === $("diffReviewModal")) closeDiffReviewModal();
+    });
+  }
+  if ($("diffReviewFilterBar")) {
+    $("diffReviewFilterBar").querySelectorAll(".diff-filter-tab").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        _activeDiffFilter = tab.dataset.filter || "all";
+        renderDiffReviewBody();
+      });
+    });
+  }
+
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      closeDiffReviewModal();
       closeCapabilitiesModal();
       closeRemoveProjectModal();
     } else if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "b") {

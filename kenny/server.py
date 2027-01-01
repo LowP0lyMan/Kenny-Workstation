@@ -100,6 +100,15 @@ from .models import (
     SettingsUpdate,
 )
 from .projects import ProjectManager
+from .run_tracker import (
+    find_run_manifest,
+    get_run_diff,
+    list_runs,
+    make_message_run_summary,
+    revert_last_run,
+    revert_run,
+    start_run,
+)
 from .providers import (
     BaseProvider,
     CerebrasProvider,
@@ -587,6 +596,124 @@ def create_app(
             return project_manager.create_folder(project_id, req.path)
         except (PermissionError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _project_root_for(project_id: str) -> Path:
+        proj = project_manager.get(project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
+        return Path(proj.path).resolve()
+
+    def _resolve_run_project_root(run_id_or_key: str, project_id: str | None = None) -> Path:
+        candidates: list[Path] = []
+        if project_id:
+            candidates.append(_project_root_for(project_id))
+        active = project_manager.get_active()
+        if active:
+            p = Path(active.path).resolve()
+            if p not in candidates:
+                candidates.append(p)
+        for proj in project_manager.list_projects():
+            p = Path(proj.path).resolve()
+            if p not in candidates:
+                candidates.append(p)
+        if ws_dir not in candidates:
+            candidates.append(ws_dir)
+        for root in candidates:
+            if find_run_manifest(root, run_id_or_key) is not None:
+                return root
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id_or_key}")
+
+    def _mark_run_reverted_in_sessions(run_id: str, run_key: str) -> None:
+        if not run_id and not run_key:
+            return
+        for s_meta in session_store.list_sessions():
+            sid = str(s_meta.get("id") or "")
+            if not sid:
+                continue
+            try:
+                sess = session_store.get(sid)
+            except Exception as exc:
+                logger.warning("[Runs] Could not inspect session %s during revert sync: %s", sid, exc)
+                continue
+            if sess is None:
+                continue
+            updated = False
+            for msg in sess.messages:
+                rs = msg.run_summary
+                if not isinstance(rs, dict):
+                    continue
+                if (run_key and rs.get("run_key") == run_key) or (run_id and rs.get("run_id") == run_id):
+                    if not rs.get("reverted"):
+                        rs["reverted"] = True
+                        updated = True
+            if updated:
+                session_store.save(sess)
+
+    @app.get("/api/runs/{run_id}/diff")
+    async def get_run_diff_global(run_id: str, project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        root = _resolve_run_project_root(run_id, project_id=project_id)
+        diff = await asyncio.to_thread(get_run_diff, root, run_id)
+        if not diff.get("ok"):
+            err_msg = str(diff.get("error") or "Diff failed.")
+            status_code = 404 if "not found" in err_msg.lower() else 400
+            raise HTTPException(status_code=status_code, detail=err_msg)
+        return diff
+
+    @app.post("/api/runs/{run_id}/revert")
+    async def revert_run_global(run_id: str, project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        root = _resolve_run_project_root(run_id, project_id=project_id)
+        result = await asyncio.to_thread(revert_run, root, run_id)
+        if not result.get("ok"):
+            err_msg = str(result.get("error") or "Revert failed.")
+            status_code = 404 if "not found" in err_msg.lower() else 400
+            raise HTTPException(status_code=status_code, detail=err_msg)
+        _mark_run_reverted_in_sessions(str(result.get("run_id") or ""), str(result.get("run_key") or ""))
+        return result
+
+    @app.get("/api/projects/{project_id}/runs")
+    async def list_project_runs(project_id: str) -> dict[str, Any]:
+        root = _project_root_for(project_id)
+        runs = list_runs(root)
+        latest_active = next(
+            (r for r in runs if r.get("status") == "active" and int(r.get("total_changes") or 0) > 0),
+            None,
+        )
+        return {
+            "project_id": project_id,
+            "latest_active_run": latest_active,
+            "runs": runs,
+        }
+
+    @app.get("/api/projects/{project_id}/runs/{run_key}/diff")
+    async def get_project_run_diff(project_id: str, run_key: str) -> dict[str, Any]:
+        root = _project_root_for(project_id)
+        diff = await asyncio.to_thread(get_run_diff, root, run_key)
+        if not diff.get("ok"):
+            err_msg = str(diff.get("error") or "Diff failed.")
+            status_code = 404 if "not found" in err_msg.lower() else 400
+            raise HTTPException(status_code=status_code, detail=err_msg)
+        return diff
+
+    @app.post("/api/projects/{project_id}/runs/revert-last")
+    async def revert_project_last_run(project_id: str) -> dict[str, Any]:
+        root = _project_root_for(project_id)
+        result = await asyncio.to_thread(revert_last_run, root)
+        if not result.get("ok"):
+            status_code = 404 if "No reversible agent run" in str(result.get("error") or "") else 400
+            raise HTTPException(status_code=status_code, detail=result.get("error") or "Revert failed.")
+        _mark_run_reverted_in_sessions(str(result.get("run_id") or ""), str(result.get("run_key") or ""))
+        return result
+
+    @app.post("/api/projects/{project_id}/runs/{run_key}/revert")
+    async def revert_project_run(project_id: str, run_key: str) -> dict[str, Any]:
+        root = _project_root_for(project_id)
+        result = await asyncio.to_thread(revert_run, root, run_key)
+        if not result.get("ok"):
+            err_msg = str(result.get("error") or "Revert failed.")
+            status_code = 404 if "not found" in err_msg.lower() else 400
+            raise HTTPException(status_code=status_code, detail=err_msg)
+        _mark_run_reverted_in_sessions(str(result.get("run_id") or ""), str(result.get("run_key") or ""))
+        return result
 
     _WORKSPACE_MEDIA_MIME: dict[str, str] = {
         ".png": "image/png",
@@ -1329,9 +1456,14 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.post("/api/local-models/{model_id}/cancel")
-    async def cancel_local_download(model_id: str) -> dict[str, Any]:
+    async def cancel_local_download(
+        model_id: str,
+        req: LocalDownloadRequest | None = None,
+        quantization: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        chosen_quant = (req.quantization if req and req.quantization else None) or quantization
         try:
-            return model_manager.cancel_download(model_id)
+            return model_manager.cancel_download(model_id, quantization=chosen_quant)
         except ModelNotAllowedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
@@ -1418,6 +1550,15 @@ def create_app(
         sess = session_store.get(session_id)
         if not sess:
             raise HTTPException(status_code=404, detail="Session not found")
+        proj = project_manager.get(sess.project_id) if sess.project_id else project_manager.get_active()
+        proj_root = Path(proj.path).resolve() if proj else ws_dir
+        for msg in sess.messages:
+            if isinstance(msg.run_summary, dict):
+                rk = str(msg.run_summary.get("run_key") or msg.run_summary.get("run_id") or "")
+                if rk:
+                    mf = find_run_manifest(proj_root, rk)
+                    if mf is not None:
+                        msg.run_summary["reverted"] = bool(mf.get("reverted"))
         return sess.model_dump()
 
     @app.delete("/api/sessions/{session_id}")
@@ -1672,6 +1813,7 @@ def create_app(
 
             new_interaction_id: str | None = None
             apply_target_path: str | None = None
+            run_summary: dict[str, Any] | None = None
             assistant_msg_idx: int | None = existing_assistant_idx
             last_flush = time.monotonic()
             req_started = time.monotonic()
@@ -1699,6 +1841,7 @@ def create_app(
                             tool_events=list(tool_events),
                             blocks=blocks_copy,
                             apply_target_path=apply_target_path,
+                            run_summary=run_summary,
                         ),
                         project_id=active_proj_id,
                         previous_interaction_id=new_interaction_id,
@@ -1713,9 +1856,20 @@ def create_app(
                         blocks=blocks_copy,
                         thinking=thinking_val,
                         apply_target_path=apply_target_path,
+                        run_summary=run_summary,
                         previous_interaction_id=new_interaction_id,
                     )
                 last_flush = time.monotonic()
+
+            def _finalize_run_summary() -> dict[str, Any] | None:
+                nonlocal run_summary
+                if active_run_session is None:
+                    return None
+                finalized = active_run_session.finalize()
+                if finalized and int(finalized.get("files_count") or 0) > 0:
+                    run_summary = make_message_run_summary(finalized)
+                    return run_summary
+                return None
 
             # Inform frontend immediately of the persisted session_id
             yield _sse_frame({"type": "session", "session_id": session_id})
@@ -1832,6 +1986,20 @@ def create_app(
 
             active_provider_name: ProviderName = req.provider
             active_model_id: str = req.model
+            latest_user_label = (
+                base_provider_messages[-1].content.strip()[:160]
+                if base_provider_messages and base_provider_messages[-1].role == "user"
+                else ""
+            )
+            active_run_session = (
+                start_run(
+                    toolkit.workspace_dir,
+                    session_id=session_id,
+                    label=latest_user_label,
+                )
+                if req.agent_mode
+                else None
+            )
 
             try:
                 # ---- Direct /planner and /executor slash commands + Team Work (Planners → Executors) ----
@@ -1995,6 +2163,7 @@ def create_app(
                                     previous_interaction_id=None,
                                     images=r_imgs or None,
                                     thinking_enabled=effective_thinking_enabled,
+                                    run_session=active_run_session if role_agent_mode else None,
                                 ):
                                     ev_type = ev.get("type")
                                     if ev_type == "done":
@@ -2172,6 +2341,10 @@ def create_app(
                                 yield item
                         if not e_ok:
                             return
+                        finalized_rs = _finalize_run_summary()
+                        if finalized_rs is not None:
+                            _persist_assistant(role="assistant", content_override="".join(collected_text))
+                            yield _sse_frame({"type": "run_summary", "run_summary": finalized_rs})
                         if notifications_on and not app.state.client_window_focused:
                             notify_desktop_background(
                                 "Kenny відповів",
@@ -2223,6 +2396,10 @@ def create_app(
                         return
 
                     final_text = "".join(collected_text).strip()
+                    finalized_rs = _finalize_run_summary()
+                    if finalized_rs is not None:
+                        _persist_assistant(role="assistant", content_override="".join(collected_text))
+                        yield _sse_frame({"type": "run_summary", "run_summary": finalized_rs})
                     if notifications_on and not app.state.client_window_focused:
                         notify_desktop_background(
                             "Kenny відповів",
@@ -2288,6 +2465,7 @@ def create_app(
                                 previous_interaction_id=None,
                                 images=vision_images or None,
                                 thinking_enabled=effective_thinking_enabled,
+                                run_session=active_run_session if req.agent_mode else None,
                             ):
                                 ev_type = ev.get("type")
                                 if ev_type == "done":
@@ -2337,8 +2515,11 @@ def create_app(
                                 raise ProviderError(f"Empty response from {active_provider_name}/{active_model_id}")
 
                             final_text = "".join(collected_text).strip()
-                            if final_text or tool_events:
+                            finalized_rs = _finalize_run_summary()
+                            if final_text or tool_events or finalized_rs is not None:
                                 _persist_assistant(role="assistant", content_override="".join(collected_text))
+                            if finalized_rs is not None:
+                                yield _sse_frame({"type": "run_summary", "run_summary": finalized_rs})
                             if notifications_on and not app.state.client_window_focused:
                                 notify_desktop_background(
                                     "Kenny відповів",
@@ -2447,6 +2628,7 @@ def create_app(
                         previous_interaction_id=req.previous_interaction_id,
                         images=vision_images or None,
                         thinking_enabled=effective_thinking_enabled,
+                        run_session=active_run_session if req.agent_mode else None,
                     ):
                         ev_type = ev.get("type")
                         if ev_type == "done":
@@ -2486,10 +2668,13 @@ def create_app(
                         yield _sse_frame(ev)
 
                     final_text = "".join(collected_text).strip()
-                    if final_text or tool_events:
+                    finalized_rs = _finalize_run_summary()
+                    if final_text or tool_events or finalized_rs is not None:
                         _persist_assistant(
                             role="assistant", content_override="".join(collected_text)
                         )
+                    if finalized_rs is not None:
+                        yield _sse_frame({"type": "run_summary", "run_summary": finalized_rs})
                     if (attempt_text_emitted or attempt_tool_executed) and notifications_on and not app.state.client_window_focused:
                         body_preview = (
                             sanitize_notification_text(final_text, max_len=100)
@@ -2592,6 +2777,11 @@ def create_app(
                     "traceback": tb if debug_on else None,
                 }
                 yield _sse_frame(err_ev)
+            finally:
+                if active_run_session is not None and not active_run_session._finalized:
+                    finalized_rs = _finalize_run_summary()
+                    if finalized_rs is not None and (collected_text or tool_events):
+                        _persist_assistant(role="assistant", content_override="".join(collected_text))
 
         return StreamingResponse(
             event_generator(),
